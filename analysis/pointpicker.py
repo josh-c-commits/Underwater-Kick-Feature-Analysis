@@ -378,6 +378,94 @@ def pick_point(
     return _PointPicker(image_bgr, mask=mask, title=title, initial_point=initial_point).run()
 
 
+class _SwimPicker(_PointPicker):
+    """Mark identity and wall departure independently, in video rather than on a still."""
+
+    def __init__(self, source, fps, count, first, step, need_seed, need_departure):
+        if not np.isfinite(step) or step <= 0:
+            raise ValueError("The time jump must be a positive number of seconds.")
+        self.source, self.fps, self.count = source, fps, count
+        self.frame, self.step = min(max(1, first), count), step
+        self.need_seed, self.need_departure = need_seed, need_departure
+        self.seed = self.departure = self.editing = None
+        super().__init__(cv2.cvtColor(source.get(self.frame), cv2.COLOR_RGB2BGR))
+
+    def _on_click(self, x, y):
+        if self.need_seed:
+            self.seed = (self.frame, round(x * self.source.width / self._width),
+                         round(y * self.source.height / self._height))
+            super()._on_click(x, y)
+
+    def _on_key(self, event):
+        key = event.key or ""
+        if self.editing is not None:
+            if key == "escape":
+                self.editing = None
+            elif key == "enter":
+                try:
+                    seconds = float(self.editing)
+                    if np.isfinite(seconds) and seconds > 0:
+                        self.step = seconds
+                except ValueError:
+                    pass
+                self.editing = None
+            elif key == "backspace":
+                self.editing = self.editing[:-1]
+            elif key in "0123456789." and len(key) == 1:
+                self.editing += key
+        elif key in ("left", "right", "up", "down", "home", "end"):
+            jump = max(1, round(self.fps * self.step))
+            change = {"left": -1, "right": 1, "down": -jump, "up": jump,
+                      "home": -self.count, "end": self.count}[key]
+            self.frame = min(max(1, self.frame + change), self.count)
+            self.ax.images[0].set_data(self.source.get(self.frame))
+            self.point = ((self.seed[1] * self._width / self.source.width,
+                           self.seed[2] * self._height / self.source.height)
+                          if self.seed and self.seed[0] == self.frame else None)
+        elif key == "j":
+            self.editing = ""
+        elif key == "p" and self.need_departure:
+            self.departure = {"push_off_frame": self.frame}
+        elif key == "a" and self.need_departure:
+            self.departure = {"already_swimming": True}
+        elif key == "enter" and self._result() is not None:
+            self._finish()
+        elif key == "escape":
+            self._finish(cancelled=True)
+        self._redraw()
+
+    def _update_title(self):
+        instructions = [f"Frame {self.frame}/{self.count}   {(self.frame-1)/self.fps:.3f} s",
+                        f"←/→ one frame   ↑/↓ ±{self.step:g} s   j=change jump   Enter=save   Esc=cancel"]
+        if self.need_seed:
+            instructions.append("Click the swimmer (seed: " +
+                                (f"frame {self.seed[0]})" if self.seed else "not set)"))
+        if self.need_departure:
+            instructions.append("p=feet leave wall here   a=clip begins clear of push-off   " +
+                                (str(self.departure) if self.departure else "(choose one)"))
+        if self.editing is not None:
+            instructions.append(f"Jump in seconds: {self.editing}_   Enter to apply")
+        self.ax.set_title("\n".join(instructions), fontsize=9)
+
+    def _result(self):
+        if (self._cancelled or (self.need_seed and self.seed is None)
+                or (self.need_departure and self.departure is None)):
+            return None
+        return {"seed": self.seed, "departure": self.departure}
+
+
+def pick_swim(video, first=1, step=1.0, need_seed=True, need_departure=False):
+    from .frames import fps, frame_count
+    from .review import FrameSource
+
+    source = FrameSource(video)
+    try:
+        return _SwimPicker(source, fps(video), frame_count(video), first, step,
+                           need_seed, need_departure).run()
+    finally:
+        source.close()
+
+
 def label_keypoints(
     image_bgr: np.ndarray,
     names,

@@ -74,11 +74,10 @@ def load_keyframes(path: str) -> List[Keyframe]:
 
 
 def save_keyframes(path: str, keyframes: Sequence[Keyframe], video: Optional[str] = None) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    from .cache import write_json
     entries = [{"frame": k.frame} if k.absent else {"frame": k.frame, "x": k.x, "y": k.y}
                for k in sorted(keyframes, key=lambda k: k.frame)]
-    with open(path, "w") as handle:
-        json.dump({"video": video, "keyframes": entries}, handle, indent=2)
+    write_json(path, {"video": video, "keyframes": entries})
 
 
 def merge_keyframes(existing: Sequence[Keyframe], new: Sequence[Keyframe]) -> List[Keyframe]:

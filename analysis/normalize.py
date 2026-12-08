@@ -69,10 +69,11 @@ class ClipInfo:
     # undoes the underwater window's distortion (see lens.py).
     camera_lens: Optional[str] = None
     source_width: Optional[int] = None
+    source_sha256: Optional[str] = None
 
     def save(self, path: str) -> None:
-        with open(path, "w") as handle:
-            json.dump(asdict(self), handle, indent=2)
+        from .cache import write_json
+        write_json(path, asdict(self))
 
     @classmethod
     def load(cls, path: str) -> "ClipInfo":
@@ -243,6 +244,7 @@ def normalize_video(
         )
     if level_line is not None and rotate is not None:
         raise ValueError("Give either a rotation or a level line, not both.")
+    from .cache import fingerprint
     stream = probe(input_path)
     hlg = tone_map and stream.get("color_transfer") == "arib-std-b67"
     if level_line is not None:
@@ -271,6 +273,7 @@ def normalize_video(
         tone_mapped="hlg" if hlg else None,
         ignore_above=int(round(ignore_top * out_h)) if ignore_top else None,
         camera_lens=camera_lens(input_path), source_width=int(stream["width"]),
+        source_sha256=fingerprint(input_path),
     )
     info.save(info_path(output_path))
     return info

@@ -85,6 +85,28 @@ class _MarkRange(argparse.Action):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="analysis")
     sub = parser.add_subparsers(dest="command", required=True)
+    p_run = sub.add_parser("run", help="measure one clip in metres; resume completed work")
+    p_run.add_argument("clip", help="clip name, raw video path, or normalized video path")
+    p_run.add_argument("--settings", default="workflow.json", help="pool and camera settings")
+    p_run.add_argument("--redo", action="append", choices=["normalize", "detect", "track", "pose", "analyze"],
+                       default=[], help="force a computed stage; can be repeated")
+    pose = p_run.add_mutually_exclusive_group()
+    pose.add_argument("--model", help="MediaPipe model file, e.g. when running on the PC")
+    pose.add_argument("--poses", help="import full-frame landmarks from this exact normalized clip")
+    pose.add_argument("--defer-pose", action="store_true", help="finish metric tracking without running MediaPipe")
+    wall = p_run.add_mutually_exclusive_group()
+    wall.add_argument("--push-off-frame", type=int, help="frame where the feet leave the wall (saved per clip)")
+    wall.add_argument("--already-swimming", action="store_true",
+                      help="the clip starts after the wall exclusion interval (saved per clip)")
+    p_run.add_argument("--guard-seconds", type=float, help="exclude this long after push-off (default 0.15 s)")
+    p_run.add_argument("--start-frame", type=int, help="optional first measurement frame, independent of the seed")
+    p_run.add_argument("--end-frame", type=int, help="optional last underwater measurement frame")
+    p_run.add_argument("--step-seconds", type=float, default=1.0, help="initial time jump in the picker")
+    p_run.add_argument("--render", nargs="+", default=[],
+                       choices=["calibration", "overlay", "spotlight", "follow", "pose"],
+                       help="write only these optional pictures or videos")
+    p_run.add_argument("--accept-verified-clicks", action="store_true",
+                       help="confirm you have checked saved inputs after a change of video/reference")
 
     p_normalize = sub.add_parser(
         "normalize-video",
@@ -158,6 +180,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_track.add_argument("--sheet", default=None, metavar="OUT_PNG",
                           help="also write a contact sheet of crops for quick verification")
     p_track.add_argument("--sheet-stride", type=int, default=30)
+    p_track.add_argument("--redetect", action="store_true",
+                         help="rebuild the motion candidates even if video and settings match")
+    p_track.add_argument("--auto-seed", action="store_true",
+                         help="allow the largest-object fallback instead of picking a new swimmer")
+    p_track.add_argument("--step-seconds", type=float, default=1.0,
+                         help="initial time jump in the swimmer picker")
 
     p_review = sub.add_parser(
         "review", help="step through a tracked clip frame by frame and fix it with keyframes"
@@ -286,9 +314,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--fps", type=float, default=None)
     p_analyze.add_argument("--calibration", default=None,
                             help="calibration json (default: the clip's own at "
-                                 "data/calibrations/<clip>.json, found via --video); without "
-                                 "one, speeds stay in px/s")
+                                 "data/calibrations/<clip>.json, found via --video); required "
+                                 "for measurements unless --diagnostic is given")
     p_analyze.add_argument("--smooth-window", type=int, default=11)
+    p_analyze.add_argument("--diagnostic", action="store_true",
+                           help="allow a partial ruler or pixel-only output for checking tracking")
+    p_analyze.add_argument("--box-rhythm", action="store_true",
+                           help="also print the legacy silhouette frequency estimate; not individual kicks")
 
     p_overlay = sub.add_parser(
         "overlay",
@@ -311,7 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
                                  "marks shown. Rebuilds exactly the image the marks were "
                                  "clicked on: stabilized or not, from the same --frames. "
                                  "OUT should be a .png.")
-    p_overlay.add_argument("--max-samples", type=int, default=120,
+    p_overlay.add_argument("--max-samples", type=int, default=None,
                             help="frames median-composited into the still's reference image")
 
     p_export = sub.add_parser(
@@ -352,14 +384,20 @@ def build_parser() -> argparse.ArgumentParser:
                             help="tracking csv; crops around the swimmer before detection, "
                                  "which is what makes a ~0.3%%-of-frame subject detectable")
     p_extract.add_argument("--crop-size", type=int, nargs=2, metavar=("W", "H"), default=None,
-                            help="fixed crop size (default: 3x the median tracked box)")
+                            help="fixed crop size (default: a square --crop-scale body lengths "
+                                 "across)")
+    p_extract.add_argument("--crop-scale", type=float, default=2.0,
+                            help="with --boxes, the square crop's side in body lengths (default 2)")
+    p_extract.add_argument("--rotate-crop", choices=["none", "cw", "ccw", "auto"], default="none",
+                            help="turn each crop a quarter turn before detection; auto puts the "
+                                 "swimmer's head up. Worth trying both ways: the detector is "
+                                 "trained mostly on upright people")
     p_extract.add_argument("--no-world", action="store_true",
                             help="skip pose_world_landmarks columns")
     p_extract.add_argument("--cpu", action=argparse.BooleanOptionalAction, default=False,
                             dest="use_cpu",
-                            help="use the CPU delegate instead of GPU (default is GPU, "
-                                 "for speed). Pass --cpu if you hit the macOS Metal "
-                                 "crash (DrishtiMetalHelper / 'Service is unavailable')")
+                            help="use the CPU delegate instead of GPU. Some macOS builds abort "
+                                 "on either delegate; use run --defer-pose and continue on the PC")
 
     p_annotate = sub.add_parser("annotate", help="video + csv -> annotated video")
     p_annotate.add_argument("input_video")
@@ -386,7 +424,8 @@ DEFAULT_LABEL_SET = [
 
 def _run_track(args) -> None:
     from .overlay import draw_overlay
-    from .tracking import contact_sheet, detect_boxes, suggest_roi
+    from .cache import atomic_target
+    from .tracking import cached_candidates, contact_sheet, detect_boxes
 
     for path in (args.out_csv, args.preview, args.sheet):
         if path:
@@ -394,10 +433,6 @@ def _run_track(args) -> None:
 
     top = _ignored_rows(args.input_video)
     roi = tuple(args.roi) if args.roi else None
-    if roi is None and not args.no_auto_roi:
-        roi = suggest_roi(args.input_video, max_samples=min(args.max_samples, 60),
-                          ignore_above=top)
-        print(f"Auto-detected search band: rows {roi[0]}-{roi[1]}")
 
     from .association import (
         Keyframe, keyframes_path, load_keyframes, merge_keyframes, save_keyframes,
@@ -408,15 +443,14 @@ def _run_track(args) -> None:
     added = [Keyframe(1, *args.seed)] if args.seed else []
     added += [Keyframe(int(frame), x, y) for frame, x, y in args.seed_at]
     added += [Keyframe(int(frame)) for frame in args.absent]
-    if args.pick_seed is not None:
-        from .frames import frame_at
-        from .pointpicker import pick_point
+    if args.pick_seed is not None or (not args.auto_seed and not any(
+            not k.absent for k in stored + added)):
+        from .pointpicker import pick_swim
 
-        point = pick_point(frame_at(args.input_video, args.pick_seed),
-                           title=f"Click the swimmer to track (frame {args.pick_seed})")
-        if point is None:
+        picked = pick_swim(args.input_video, first=args.pick_seed or 1, step=args.step_seconds)
+        if picked is None:
             raise SystemExit("No point selected.")
-        added.append(Keyframe(args.pick_seed, float(point[0]), float(point[1])))
+        added.append(Keyframe(*picked["seed"]))
     keyframes = merge_keyframes(stored, added)
     if added:
         save_keyframes(key_file, keyframes, video=args.input_video)
@@ -429,15 +463,14 @@ def _run_track(args) -> None:
               "more than one lane occupied is often the wrong swimmer. Add one with "
               "--pick-seed FRAME.")
 
-    from .tracking import candidates_path, detect_candidates
-
-    candidates = detect_candidates(
-        args.input_video, roi=roi, min_area=args.min_area, sigma=args.sigma,
+    candidates = cached_candidates(
+        args.input_video, args.out_csv, roi=roi, auto_roi=not args.no_auto_roi,
+        force=args.redetect, min_area=args.min_area, sigma=args.sigma,
         stabilize=args.stabilize, max_samples=args.max_samples, ignore_above=top,
     )
     boxes = detect_boxes(args.input_video, keyframes=keyframes, candidates=candidates)
-    boxes.to_csv(args.out_csv, index=False)
-    candidates[0].to_csv(candidates_path(args.out_csv), index=False)
+    with atomic_target(args.out_csv) as tmp:
+        boxes.to_csv(tmp, index=False)
     print(f"Boxes saved to: {args.out_csv}")
     print(f"To review frame by frame and fix it with keyframes:\n"
           f"  uv run python -m analysis review {args.input_video} {args.out_csv}")
@@ -535,6 +568,20 @@ def _check_calibration_frames(args, reference, plate, frames, top=None) -> None:
               "this and `track` with --stabilize, which corrects for it.")
 
 
+def _pick_surface(reference, existing=None):
+    from .pointpicker import label_keypoints
+
+    names = [f"rope {i}" for i in range(1, 6)]
+    placed = label_keypoints(reference, names, title="Click 3-5 points along the surface rope, "
+                             "spread across the frame (s=skip, Enter=finish).", existing=existing)
+    if placed is None:
+        raise SystemExit("Cancelled while clicking the rope.")
+    surface = [placed[name] for name in names if placed.get(name) is not None]
+    if len({p[0] for p in surface}) < 2:
+        raise SystemExit("The rope needs at least two points spread across the frame; nothing was saved.")
+    return surface
+
+
 def _run_calibrate(args) -> None:
     from .calibration import (
         Calibration, bend_report, calibration_path, coincident_lines, reference_line_from_clicks,
@@ -542,7 +589,7 @@ def _run_calibrate(args) -> None:
     )
     from .frames import frame_size
     from .pointpicker import label_keypoints
-    from .tracking import calibration_reference
+    from .tracking import calibration_reference, project_reference_cache
 
     # Fail before building the reference image or opening any window.
     mark_lists = _mark_lists(args)
@@ -584,7 +631,8 @@ def _run_calibrate(args) -> None:
     _ensure_parent(args.out_json)
     top = _ignored_rows(args.input_video)
     reference, plate = calibration_reference(args.input_video, frames, args.stabilize,
-                                             args.max_samples, progress=True, ignore_above=top)
+                                             args.max_samples, progress=True, ignore_above=top,
+                                             cache_dir=project_reference_cache(args.input_video))
     if frames is not None:
         _check_calibration_frames(args, reference, plate, frames, top)
 
@@ -610,20 +658,9 @@ def _run_calibrate(args) -> None:
             "No usable reference lines, so nothing was saved. Each line needs at least "
             "two visible marks whose real distances you know -- try different --marks."
         )
-    surface = []
-    if args.surface:
-        names = [f"rope {i}" for i in range(1, 6)]
-        placed = label_keypoints(
-            reference, names,
-            title="Click 3-5 points along the lane rope, spread across the frame "
-                  "(s = skip one; enter when done).",
-            existing=previous.get("surface") or None,
-        )
-        if placed is None:
-            raise SystemExit("Cancelled while clicking the rope.")
-        surface = [placed[name] for name in names if placed.get(name) is not None]
-        if len(surface) < 2:
-            raise SystemExit("The rope needs at least two points; nothing was saved.")
+    # A known lens can give metric depth, so its normal calibration always includes the rope.
+    surface = (_pick_surface(reference, previous.get("surface") or None)
+               if args.surface or lens is not None else [])
     for first, second in coincident_lines(lines):
         print(f"Warning: '{first}' and '{second}' were clicked in the same places, so they "
               "are one line counted twice. The second line should run somewhere else in "
@@ -637,6 +674,7 @@ def _run_calibrate(args) -> None:
         lines=lines, frame_size=frame_size(args.input_video), video=args.input_video,
         reference=reference_kind, frames=frames, lens=lens, surface=surface,
         under_rope=args.under_rope, rope_offset=args.rope_offset, camera_depth=args.camera_depth,
+        max_samples=args.max_samples,
     )
     if args.under_rope and len(lines) < 2:
         raise SystemExit("--under-rope needs both floor lines usable; nothing was saved.")
@@ -802,13 +840,17 @@ def _run_analyze(args) -> None:
     fps = args.fps if args.fps is not None else video_fps(args.video)
 
     calibration = _load_calibration(args.calibration, args.video)
+    if not args.diagnostic and (calibration is None or not calibration.lens
+                                or not calibration.lines or len(calibration.surface) < 2):
+        raise SystemExit("Swim measurements need a metric ruler, lens and surface-rope calibration. "
+                         "Use run for setup, or --diagnostic for tracking checks only.")
 
     boxes = pd.read_csv(args.boxes_csv)
     table = kinematics(boxes, fps, calibration=calibration,
                        smooth_window=args.smooth_window)
     table.to_csv(args.out_csv, index=False)
     print(f"Kinematics saved to: {args.out_csv}\n")
-    print(json.dumps(summarize(table, fps), indent=2))
+    print(json.dumps(summarize(table, fps, include_rhythm=args.box_rhythm), indent=2))
     if calibration is None:
         print("\nSpeeds are in px/s. Pass --calibration for metres, or compare the "
               "velocity fluctuation index, which is dimensionless.")
@@ -853,31 +895,36 @@ def _run_body_length(args) -> None:
     print(f"Plot saved to: {args.out_png}")
 
 
+def pick_level_line(video):
+    from .normalize import median_frame
+    from .pointpicker import label_keypoints
+
+    names = ["a point near the left edge", "a point near the right edge"]
+    placed = label_keypoints(median_frame(video), names,
+                             title="Click two points far apart on the same horizontal rope, "
+                                   "about equally far from the image centre.")
+    if not placed or any(placed.get(name) is None for name in names):
+        raise SystemExit("Levelling needs both points; nothing was written.")
+    return [list(placed[name]) for name in names]
+
+
 def main(argv=None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "normalize-video":
-        from .normalize import info_path, median_frame, normalize_video, roll_from_points
+    if args.command == "run":
+        from .workflow import run
+        run(args)
+
+    elif args.command == "normalize-video":
+        from .normalize import info_path, normalize_video, roll_from_points
 
         if args.ignore_top is not None and not 0 < args.ignore_top < 1:
             raise SystemExit("--ignore-top is a fraction of the frame height, between 0 and 1.")
         _ensure_parent(args.output_video)
         level_line = None
         if args.level:
-            from .pointpicker import label_keypoints
-
-            names = ["a point near the left edge", "a point near the right edge"]
-            print("Building a still to click on...")
-            placed = label_keypoints(
-                median_frame(args.input_video), names,
-                title="Click a line that's horizontal in the pool, e.g. the lane rope, near the "
-                      "left and right edges, about equally far from the middle\n(the lens bends "
-                      "lines away from the centre; points either side cancel it). Scroll to zoom.",
-            )
-            if not placed or any(placed.get(name) is None for name in names):
-                raise SystemExit("Levelling needs both points; nothing was written.")
-            level_line = [list(placed[name]) for name in names]
+            level_line = pick_level_line(args.input_video)
             print(f"Camera roll from your line: {roll_from_points(*level_line):+.2f} degrees.")
         print("Normalizing (4K takes a few minutes)...")
         info = normalize_video(args.input_video, args.output_video, rotate=args.rotate,
@@ -934,13 +981,15 @@ def main(argv=None) -> None:
                 raise SystemExit("--still draws a calibration's lines; pass --calibration.")
             if not args.out_video.lower().endswith((".png", ".jpg", ".jpeg")):
                 raise SystemExit("--still writes a picture: give an output path ending .png")
-            from .tracking import calibration_reference
+            from .tracking import calibration_reference, project_reference_cache
 
             # Rebuilt exactly as calibrate built it, so the marks show under
             # their rings -- including markers only down for calibration.frames.
             reference, _ = calibration_reference(
                 args.input_video, calibration.frames, calibration.reference == "stabilized",
-                args.max_samples, progress=True, ignore_above=_ignored_rows(args.input_video),
+                args.max_samples or calibration.max_samples, progress=True,
+                ignore_above=_ignored_rows(args.input_video),
+                cache_dir=project_reference_cache(args.input_video),
             )
             draw_calibration_still(reference, calibration, args.out_video, every=args.every)
             return
@@ -966,18 +1015,23 @@ def main(argv=None) -> None:
         _run_body_length(args)
 
     elif args.command == "extract":
+        from pathlib import Path
+        from .cache import atomic_target, fingerprint, write_json
         from .pose_extraction import extract
-        _ensure_parent(args.csv_path)
-        extract(
-            args.input_video,
-            args.csv_path,
-            args.model,
-            normalize=not args.no_normalize,
-            use_cpu=args.use_cpu,
-            boxes_csv=args.boxes,
-            crop_size=tuple(args.crop_size) if args.crop_size else None,
-            include_world=not args.no_world,
-        )
+        with atomic_target(args.csv_path) as tmp:
+            extract(
+                args.input_video, str(tmp), args.model,
+                normalize=not args.no_normalize, use_cpu=args.use_cpu, boxes_csv=args.boxes,
+                crop_size=tuple(args.crop_size) if args.crop_size else None,
+                include_world=not args.no_world, crop_scale=args.crop_scale,
+                turn=None if args.rotate_crop == "none" else args.rotate_crop,
+            )
+        write_json(Path(args.csv_path).with_suffix(".json"),
+                   dict(version=1, video_sha256=fingerprint(args.input_video),
+                        boxes_sha256=fingerprint(args.boxes) if args.boxes else None,
+                        model_sha256=fingerprint(args.model), csv_sha256=fingerprint(args.csv_path),
+                        source="mediapipe"))
+        print(f"Pose CSV saved to: {args.csv_path}")
 
     elif args.command == "annotate":
         from .annotate import annotate

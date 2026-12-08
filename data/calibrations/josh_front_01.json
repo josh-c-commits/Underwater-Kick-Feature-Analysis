@@ -1,0 +1,72 @@
+{
+  "version": 2,
+  "video": "data/normalized/josh_front_01.mp4",
+  "frame_size": [
+    3840,
+    2160
+  ],
+  "notes": "",
+  "reference": "stabilized",
+  "frames": null,
+  "lens": {
+    "model": "flat_port",
+    "focal": 1670.0,
+    "centre": [
+      1920.0,
+      1080.0
+    ],
+    "n": 1.333
+  },
+  "surface": [
+    [
+      3770,
+      910
+    ],
+    [
+      3001,
+      931
+    ],
+    [
+      2016,
+      941
+    ],
+    [
+      1310,
+      940
+    ],
+    [
+      216,
+      924
+    ]
+  ],
+  "under_rope": false,
+  "rope_offset": 0.0,
+  "camera_depth": 0.5,
+  "lines": [
+    {
+      "name": "lane",
+      "knots": [
+        {
+          "image_x": 835.0,
+          "image_y": 1987.0,
+          "world_x": 12.8016
+        },
+        {
+          "image_x": 1620.0,
+          "image_y": 1927.0,
+          "world_x": 10.0584
+        },
+        {
+          "image_x": 2317.0,
+          "image_y": 1927.0,
+          "world_x": 7.3152
+        },
+        {
+          "image_x": 3131.0,
+          "image_y": 2008.0,
+          "world_x": 4.572
+        }
+      ]
+    }
+  ]
+}

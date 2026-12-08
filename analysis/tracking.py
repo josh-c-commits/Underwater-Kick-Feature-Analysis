@@ -26,6 +26,7 @@ information that later stages can't recover.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import cv2
@@ -33,7 +34,8 @@ import numpy as np
 import pandas as pd
 
 from .frames import fps as video_fps
-from .frames import frame_size, iter_frames, median_background, stack_median
+from .frames import frame_count, frame_size, iter_frames, median_background, stack_median
+from .cache import Records, atomic_target, digest, fingerprint
 
 BOX_COLUMNS = [
     "frame",
@@ -482,6 +484,41 @@ def aligned_background(
     return plate
 
 
+def project_reference_cache(video_path):
+    path = Path(video_path).absolute()
+    if path.parent == Path("data/normalized").absolute():
+        return Path("out") / path.stem / ".cache"
+    return None
+
+
+def pool_reference(video_path, stabilize, max_samples, ignore_above, cache_dir=None,
+                   progress=False, min_response=0.5):
+    """One plate and camera path for detection, calibration and verification.
+
+    Keep the motion estimator's 5 px blur used to place existing calibration
+    marks. The resolution-dependent blur for foreground detection is separate.
+    """
+    path = None
+    if cache_dir is not None:
+        signature = digest([1, fingerprint(video_path), stabilize, max_samples,
+                            ignore_above, min_response])
+        path = Path(cache_dir) / "pool_reference.npz"
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as saved:
+                if str(saved["signature"]) == signature:
+                    return saved["plate"], saved["camera"]
+    if stabilize:
+        plate, camera = stabilized_background(video_path, max_samples, 5, min_response,
+                                              progress, ignore_above)
+    else:
+        plate = median_background(video_path, max_samples=max_samples, ignore_above=ignore_above)
+        camera = np.zeros((frame_count(video_path), 2))
+    if path is not None:
+        with atomic_target(path) as tmp:
+            np.savez(tmp, signature=signature, plate=plate, camera=camera)
+    return plate, camera
+
+
 def calibration_reference(
     video_path: str,
     frames: Optional[Tuple[int, int]] = None,
@@ -489,6 +526,7 @@ def calibration_reference(
     max_samples: int = 120,
     progress: bool = False,
     ignore_above: Optional[int] = None,
+    cache_dir=None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """
     (reference, plate): the image calibration marks are clicked on, and the
@@ -502,8 +540,8 @@ def calibration_reference(
     camera moved between placing the markers and the swim.
     """
     if stabilize:
-        plate, offsets = stabilized_background(video_path, max_samples=max_samples,
-                                               progress=progress, ignore_above=ignore_above)
+        plate, offsets = pool_reference(video_path, True, max_samples, ignore_above,
+                                        cache_dir, progress)
         if frames is None:
             return plate, plate
         if progress:
@@ -515,8 +553,8 @@ def calibration_reference(
     if frames is None:
         if progress:
             print(f"Building a median reference image from {max_samples} frames...")
-        reference = median_background(video_path, max_samples=max_samples,
-                                      ignore_above=ignore_above)
+        reference, _ = pool_reference(video_path, False, max_samples, ignore_above,
+                                      cache_dir, progress)
         return reference, reference
     if progress:
         print(f"Building the reference from frames {frames[0]}-{frames[1]}...")
@@ -644,6 +682,7 @@ def suggest_roi(
     max_samples: int = 60,
     busy_ratio: float = 4.0,
     ignore_above: Optional[int] = None,
+    background: Optional[np.ndarray] = None,
 ) -> Tuple[int, int]:
     """
     Report the rows worth searching, by measuring how much each image row
@@ -658,8 +697,9 @@ def suggest_roi(
     footage -- a tenth of the frame's width for most of the clip -- push their
     own rows out of the band.) Rows above `ignore_above` are never part of it.
     """
-    background = median_background(video_path, max_samples=max_samples,
-                                   ignore_above=ignore_above)
+    if background is None:
+        background = median_background(video_path, max_samples=max_samples,
+                                       ignore_above=ignore_above)
     background_gray = cv2.cvtColor(background, cv2.COLOR_BGR2GRAY)
 
     energies = []
@@ -739,6 +779,7 @@ def detect_candidates(
     max_samples: int = 120,
     progress: bool = True,
     ignore_above: Optional[int] = None,
+    prepared=None,
 ) -> Tuple[pd.DataFrame, np.ndarray]:
     """
     (candidates, camera): every blob that differs from the background in every
@@ -768,15 +809,16 @@ def detect_candidates(
     kernel_size = _odd(5 * scale)
 
     offsets = None
-    if stabilize:
+    if prepared is not None:
+        background, offsets = prepared
+    elif stabilize:
         if background is not None:
             raise ValueError(
                 "Pass background=None with stabilize=True: the plate has to be built "
                 "from the estimated camera path, or offsets and plate won't agree."
             )
-        background, offsets = stabilized_background(
-            video_path, max_samples, blur, min_response, progress, ignore_above
-        )
+        background, offsets = pool_reference(video_path, True, max_samples, ignore_above,
+                                             progress=progress, min_response=min_response)
     if background is None:
         if progress:
             print(f"Building median background from up to {max_samples} frames...")
@@ -829,6 +871,36 @@ def boxes_from_candidates(
 def candidates_path(boxes_csv: str) -> str:
     """Where `track` keeps the candidates behind a boxes table, for the reviewer."""
     return os.path.splitext(boxes_csv)[0] + "_candidates.csv"
+
+
+def cached_candidates(video, boxes_csv, *, roi=None, auto_roi=True, stabilize=False,
+                      max_samples=120, ignore_above=None, min_area=None, sigma=6.0, force=False):
+    """Detection depends on video/settings, never on swimmer clicks or the ruler."""
+    boxes_csv = Path(boxes_csv)
+    cache = boxes_csv.parent / ".cache"
+    blobs_path = Path(candidates_path(str(boxes_csv)))
+    camera_path = cache / (boxes_csv.stem + "_camera.npy")
+    records = Records(cache / (boxes_csv.stem + "_detection.json"))
+    inputs = [1, fingerprint(video), roi, auto_roi, stabilize, max_samples, ignore_above,
+              min_area, sigma]
+    files = [blobs_path, camera_path]
+    if not force and records.current("detect", inputs, files):
+        print("Reusing saved motion candidates and camera offsets.")
+        return pd.read_csv(blobs_path, float_precision="round_trip"), np.load(camera_path)
+    prepared = pool_reference(video, stabilize, max_samples, ignore_above,
+                              project_reference_cache(video) or cache, progress=True)
+    if auto_roi and roi is None:
+        roi = suggest_roi(video, max_samples=min(max_samples, 60), ignore_above=ignore_above,
+                          background=prepared[0])
+        print(f"Auto-detected search band: rows {roi[0]}-{roi[1]}")
+    blobs, camera = detect_candidates(video, roi=roi, min_area=min_area, sigma=sigma,
+                                      ignore_above=ignore_above, prepared=prepared)
+    with atomic_target(blobs_path) as tmp:
+        blobs.to_csv(tmp, index=False)
+    with atomic_target(camera_path) as tmp:
+        np.save(tmp, camera)
+    records.done("detect", inputs, files)
+    return blobs, camera
 
 
 def detect_boxes(

@@ -157,6 +157,26 @@ position was detected, filled, merged or a keyframe, and a line at the bottom gi
 time, status and speed. Frames are piped to ffmpeg as H.264, so the files play in
 QuickTime.
 
+**Pose extraction.** MediaPipe's pose model works in two stages. A person detector
+looks at the whole input shrunk to 224 px; a landmark model then places 33 points in
+the region it found. Given a whole 4K frame, the swimmer shrinks to under 25 px and
+the detector never fires. So `extract --boxes` runs MediaPipe on a crop around the
+tracked swimmer and converts the landmarks back to full-frame coordinates:
+
+- *Square, two body lengths across* (the upper quartile of the clean box widths, so
+  limbs aren't clipped), so the detector's 224 px go to the swimmer rather than a
+  wide strip of pool. On the two 4K clips that's 956 and 1098 px, and the swimmer
+  spans ~65–80 px of the detector's view, nose to toes, up from ~50–60.
+- *Centred on the smoothed track* the follow camera uses. In video mode MediaPipe
+  looks for the person where they were in the previous frame, which a crop jumping
+  with centroid jitter would defeat. Frames bridged by gap filling are cropped too;
+  longer losses are skipped.
+- *Two people, keep the right one.* MediaPipe is asked for up to two poses, and
+  the one whose visible landmarks sit nearest the tracked swimmer is saved.
+- *Optionally turned upright* (`--rotate-crop auto` puts the head up). The detector
+  is trained mostly on upright people; landmarks, world landmarks included, are
+  turned back before saving. Whether turning helps is for the first real run to show.
+
 ## Camera stabilization
 
 Background subtraction assumes the camera doesn't move. A camera drifting by even a
@@ -275,7 +295,36 @@ clip, whether the camera moved.
 
 ## Metrics
 
-Metrics are chosen so that as many as possible don't depend on the calibration:
+**Individual kicks (the normal workflow).** A seed identifies the swimmer, not
+the start of a kick. The feet-leave-wall frame is marked independently and a
+short guard (initially 0.15 s, adjustable) is excluded. If the clip starts
+already beyond this interval, that fact is recorded instead. Time is zero on
+frame 1. No earlier extremum is used to complete a later phase.
+
+Use the same anatomical side throughout the interval: choose the side with the
+most jointly visible hip and ankle frames. Map full-frame image positions minus
+camera offsets into the calibrated pool; hip-centred 3D model coordinates
+cannot measure the swimmer's progress down the pool. Movement of the ankle
+relative to the hip is its depth below the surface minus the hip's depth. A
+decreasing value is an upkick, an increasing value a downkick, on front or back.
+Keep uninterrupted observations (both landmarks at visibility ≥0.5, no lost
+track, suspected merge or tracking conflict). Smooth each such stretch locally.
+Find alternating extrema with at least 4 cm prominence and excursion; keep only
+phases lasting 0.06–1.0 s with *both* turns observed. These are initial analysis
+settings, tested with known synthetic motion, not validated physiological cutoffs.
+Glides, data gaps and partial phases must not be counted as observed kicks.
+
+For each accepted phase save its two frames/times, duration, net forward hip
+displacement and mean hip speed, depth and the ankle's vertical excursion/speed
+relative to the hip. Pair an adjacent downkick and upkick into a cycle; sum no
+distance across gaps. Store deltas between contiguous like phases or cycles.
+This allows testing whether foot timing or movement is associated with forward
+speed. The phase's hip displacement divided by duration **is** its mean hip
+speed, so those are not independent predictors of each other.
+
+**Silhouette diagnostics (historical).** The following global metrics describe
+the earlier box-based analysis. `analyze --box-rhythm` exposes the old frequency
+estimate; `run` never turns this estimate into kick boundaries.
 
 | Metric | Definition | Needs |
 |---|---|---|

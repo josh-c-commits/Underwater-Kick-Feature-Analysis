@@ -330,8 +330,8 @@ def kinematics(
     return result
 
 
-def summarize(kinematics_table: pd.DataFrame, fps: float) -> dict:
-    """Headline numbers for one swim."""
+def summarize(kinematics_table: pd.DataFrame, fps: float, include_rhythm: bool = True) -> dict:
+    """Silhouette diagnostics. The metric workflow never infers kick events here."""
     speed_column = "speed_m_s" if "speed_m_s" in kinematics_table else "speed_px_s"
     # The direction of whatever the speed was measured along: image x for px/s,
     # distance from the wall for m/s, which can run the other way across the frame.
@@ -349,7 +349,6 @@ def summarize(kinematics_table: pd.DataFrame, fps: float) -> dict:
         else np.ones(len(vertical), bool)
 
     finite = speed[np.isfinite(speed)]
-    kick_hz = kick_frequency(frames[observed] / fps, vertical[observed])
     mean_speed = float(np.mean(finite)) if finite.size else float("nan")
 
     summary = {
@@ -362,10 +361,13 @@ def summarize(kinematics_table: pd.DataFrame, fps: float) -> dict:
         "mean_speed": mean_speed,
         "peak_speed": float(np.max(finite)) if finite.size else float("nan"),
         "velocity_fluctuation_index": velocity_fluctuation_index(speed),
-        "kick_frequency_hz": kick_hz,
     }
-    if np.isfinite(kick_hz) and kick_hz > 0 and np.isfinite(mean_speed):
-        summary["distance_per_kick"] = abs(mean_speed) / kick_hz
+    if include_rhythm:
+        kick_hz = kick_frequency(frames[observed] / fps, vertical[observed])
+        summary["rhythm_source"] = "silhouette_centroid_periodogram"
+        summary["kick_frequency_hz"] = kick_hz
+        if np.isfinite(kick_hz) and kick_hz > 0 and np.isfinite(mean_speed):
+            summary["distance_per_kick"] = abs(mean_speed) / kick_hz
     if "depth_m" in kinematics_table and np.isfinite(kinematics_table["depth_m"]).any():
         depth = kinematics_table.loc[observed, "depth_m"].to_numpy(float)
         depth = depth[np.isfinite(depth)]

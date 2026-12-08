@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "video": "data/normalized/josh_back_old_01.mp4",
+  "frame_size": [
+    1920,
+    1080
+  ],
+  "notes": "",
+  "lines": [
+    {
+      "name": "wall",
+      "knots": [
+        {
+          "image_x": 238.0,
+          "image_y": 498.0,
+          "world_x": 0.0
+        },
+        {
+          "image_x": 990.0,
+          "image_y": 455.0,
+          "world_x": 7.86
+        }
+      ]
+    },
+    {
+      "name": "near_rope",
+      "knots": [
+        {
+          "image_x": 234.0,
+          "image_y": 498.0,
+          "world_x": 0.0
+        },
+        {
+          "image_x": 993.0,
+          "image_y": 453.0,
+          "world_x": 7.86
+        }
+      ]
+    }
+  ]
+}

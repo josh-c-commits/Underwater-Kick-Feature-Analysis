@@ -157,6 +157,8 @@ class Calibration:
     # the swimmer's distance. 0 = assume it is.
     rope_offset: float = 0.0
     camera_depth: float = 0.5
+    # Older files used the CLI's default. This is part of the reference geometry.
+    max_samples: int = 120
 
     # ---- persistence ----
 
@@ -167,6 +169,7 @@ class Calibration:
             "frame_size": list(self.frame_size) if self.frame_size else None,
             "notes": self.notes,
             "reference": self.reference,
+            "max_samples": self.max_samples,
             "frames": list(self.frames) if self.frames else None,
             "lens": self.lens.to_dict() if self.lens else None,
             "surface": [list(point) for point in self.surface],
@@ -211,6 +214,7 @@ class Calibration:
             video=data.get("video"),
             notes=data.get("notes", ""),
             reference=data.get("reference", "median"),
+            max_samples=int(data.get("max_samples", 120)),
             frames=(int(frames[0]), int(frames[1])) if frames else None,
             lens=FlatPort.from_dict(data["lens"]) if data.get("lens") else None,
             surface=[(float(x), float(y)) for x, y in data.get("surface", [])],
@@ -220,8 +224,8 @@ class Calibration:
         )
 
     def save(self, path: str) -> None:
-        with open(path, "w") as handle:
-            json.dump(self.to_dict(), handle, indent=2)
+        from .cache import write_json
+        write_json(path, self.to_dict())
 
     @classmethod
     def load(cls, path: str) -> "Calibration":
@@ -756,6 +760,8 @@ def series_world_x(
     extrapolate: bool = False,
 ) -> np.ndarray:
     """Vectorized world_x over paired image coordinate sequences."""
+    if calibration.lens is not None:
+        return calibration._lens_world_x(np.asarray(image_x), np.asarray(image_y))
     return np.array(
         [
             calibration.world_x(float(x), float(y), extrapolate=extrapolate)

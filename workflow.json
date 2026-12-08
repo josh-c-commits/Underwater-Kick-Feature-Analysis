@@ -1,0 +1,7 @@
+{
+  "marks_m": [1.8288, 4.572, 7.3152, 10.0584, 12.8016, 15.5448, 18.288, 21.0312],
+  "ignore_top": 0.33,
+  "stabilize": true,
+  "push_off_guard_s": 0.15,
+  "min_excursion_m": 0.04
+}
