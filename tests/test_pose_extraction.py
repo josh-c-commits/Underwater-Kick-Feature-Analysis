@@ -196,6 +196,7 @@ def test_extract_crops_turns_and_keeps_the_right_person(tmp_path, moving_square_
     from analysis import pose_extraction
     from analysis.association import Keyframe
     from analysis.tracking import detect_boxes
+    from mediapipe.tasks.python import vision
 
     boxes_csv = str(tmp_path / "boxes.csv")
     detect_boxes(moving_square_video, keyframes=[Keyframe(1, 52, 92)],
@@ -220,7 +221,7 @@ def test_extract_crops_turns_and_keeps_the_right_person(tmp_path, moving_square_
         seen["num_poses"] = options.num_poses
         return FakeLandmarker()
 
-    monkeypatch.setattr(pose_extraction.vision.PoseLandmarker, "create_from_options", create)
+    monkeypatch.setattr(vision.PoseLandmarker, "create_from_options", create)
     out = str(tmp_path / "poses.csv")
     pose_extraction.extract(moving_square_video, out, "fake.task", normalize=False,
                             boxes_csv=boxes_csv, turn="auto")
@@ -233,3 +234,91 @@ def test_extract_crops_turns_and_keeps_the_right_person(tmp_path, moving_square_
     assert row["nose_x"] * 320 == pytest.approx(row["box_x"] + 0.75 * side, abs=1.0)
     assert row["nose_y"] * 160 == pytest.approx(row["box_y"] + 0.5 * side, abs=1.0)
     assert row["nose_wx"] == pytest.approx(-0.3) and row["nose_wy"] == pytest.approx(0.0)
+
+
+def test_adaptive_windows_ignore_long_gaps_and_recover_a_fragment():
+    boxes = moving_boxes(lost=range(120, 200))
+    boxes.loc[boxes.frame.between(48, 85), ["box_w", "box_h"]] = [15, 12]
+    windows = crop_windows(boxes, 30, 1920, 1080, scale=1.25, adaptive=True)
+    assert windows[20][2:] == windows[65][2:] == (125, 125)
+    assert 150 not in windows
+
+
+def test_tracked_crop_stays_square_even_if_larger_than_the_frame():
+    boxes = moving_boxes()
+    windows = crop_windows(boxes, 30, 1920, 1080, crop_size=(1200, 1200), adaptive=True)
+    assert windows[1][2:] == (1080, 1080)
+    with pytest.raises(ValueError, match="square"):
+        crop_windows(boxes, 30, 1920, 1080, crop_size=(600, 400), adaptive=True)
+
+
+def test_tracked_extract_decodes_the_landmark_model(tmp_path, moving_square_video, monkeypatch):
+    import sys
+    from zipfile import ZipFile
+
+    from analysis.association import Keyframe
+    from analysis.cache import read_json
+    from analysis.cli import main
+    from analysis.tracking import detect_boxes
+
+    class Interpreter:
+        def __init__(self, model_content, num_threads):
+            assert model_content == b"landmark network"
+            self.frame = 0
+
+        def allocate_tensors(self):
+            pass
+
+        def get_input_details(self):
+            return [dict(index=0, shape=(1, 256, 256, 3), dtype=np.float32)]
+
+        def get_output_details(self):
+            return [dict(index=i, shape=(1, n), dtype=np.float32)
+                    for i, n in [(7, 117), (3, 1), (12, 195)]]
+
+        def set_tensor(self, index, image):
+            assert index == 0 and image.shape == (1, 256, 256, 3)
+            assert image.dtype == np.float32 and 0 <= image.min() <= image.max() <= 1
+
+        def invoke(self):
+            self.frame += 1
+
+        def get_tensor(self, index):
+            if index == 3:
+                return np.array([[0.1 if self.frame == 19 else 0.9]])
+            if index == 7:
+                return np.tile([0.2, 0.3, 0.4], (1, 39))
+            assert index == 12
+            return np.tile([128, 64, 32, np.log(3), 0], (1, 39))
+
+    monkeypatch.setitem(sys.modules, "ai_edge_litert.interpreter", SimpleNamespace(Interpreter=Interpreter))
+    model = tmp_path / "full.task"
+    with ZipFile(model, "w") as bundle:
+        bundle.writestr("pose_landmarks_detector.tflite", b"landmark network")
+    boxes_csv = tmp_path / "boxes.csv"
+    boxes = detect_boxes(moving_square_video, keyframes=[Keyframe(1, 52, 92)], progress=False)
+    boxes.to_csv(boxes_csv, index=False)
+    out = tmp_path / "poses.csv"
+    args = ["extract", moving_square_video, str(out), "--no-normalize", "--model", str(model),
+            "--pose-backend", "tracked", "--boxes", str(boxes_csv)]
+    main(args)
+    table = pd.read_csv(out).set_index("frame")
+    assert list(table.index) == list(range(1, 41))
+    assert pd.isna(table.at[19, "left_hip_x"]) and pd.isna(table.at[19, "nose_wx"])
+    row = table.loc[20]
+    assert row.box_w == row.box_h == round(1.25 * boxes.box_w.median())
+    assert row.nose_x * 320 == pytest.approx(row.box_x + row.box_w * .75)
+    assert row.nose_y * 160 == pytest.approx(row.box_y + row.box_h * .5)
+    assert row.nose_z == pytest.approx(.125)
+    assert row.nose_visibility == pytest.approx(.75)
+    assert (row.nose_wx, row.nose_wy, row.nose_wz) == pytest.approx((-.3, .2, .4))
+    assert read_json(out.with_suffix(".json"))["backend"] == "tracked"
+
+    main(args + ["--no-world", "--rotate-crop", "cw"])
+    row = pd.read_csv(out).iloc[19]
+    assert "nose_wx" not in row and row.nose_x * 320 == pytest.approx(row.box_x + row.box_w * .25)
+    saved = out.read_bytes()
+    boxes.iloc[:-1].to_csv(boxes_csv, index=False)
+    with pytest.raises(ValueError, match="Decoded 40 frames"):
+        main(args)
+    assert out.read_bytes() == saved

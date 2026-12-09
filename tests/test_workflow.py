@@ -165,7 +165,7 @@ def test_native_abort_keeps_tracking_and_never_commits_partial_pose(project, mon
     out, _ = project
     Path("model.task").write_bytes(b"dummy")
 
-    def abort(video, boxes, model, target):
+    def abort(video, boxes, model, target, backend):
         Path(target).write_text("partial")
         raise subprocess.CalledProcessError(134, "extract")
 
@@ -175,6 +175,44 @@ def test_native_abort_keeps_tracking_and_never_commits_partial_pose(project, mon
     assert not (out/"poses.csv").exists() and not (out/"poses.json").exists()
     assert read_json(out/"summary.json")["pose_status"] == "extraction_failed"
     assert "depth_m" in pd.read_csv(out/"kinematics.csv")
+
+
+def test_pose_cache_distinguishes_backends_and_survives_a_failed_switch(project, monkeypatch):
+    out, _ = project
+    Path("model.task").write_bytes(b"dummy")
+    calls = []
+
+    def infer(video, boxes, model, target, backend):
+        calls.append(backend)
+        landmarks().to_csv(target, index=False)
+
+    monkeypatch.setattr(workflow, "pose_worker", infer)
+    args = ["run", "trial", "--model", "model.task"]
+    main(args)
+    receipt = out / "poses.json"
+    legacy = read_json(receipt)
+    del legacy["backend"], legacy["backend_version"]
+    write_json(receipt, legacy)
+    main(args)
+    assert calls == ["mediapipe"]
+    main(args + ["--pose-backend", "tracked"])
+    settings = read_json("workflow.json")
+    settings["pose_backend"] = "tracked"
+    write_json("workflow.json", settings)
+    main(args)
+    assert calls == ["mediapipe", "tracked"]
+    assert read_json(receipt)["backend"] == "tracked"
+
+    def fail(video, boxes, model, target, backend):
+        Path(target).write_text("incomplete")
+        raise subprocess.CalledProcessError(1, "extract")
+
+    monkeypatch.setattr(workflow, "pose_worker", fail)
+    saved = [out / name for name in ("poses.csv", "poses.json", "kinematics.csv", "summary.json")]
+    before = [fingerprint(p) for p in saved]
+    with pytest.raises(SystemExit, match="previous pose"):
+        main(args + ["--pose-backend", "mediapipe"])
+    assert [fingerprint(p) for p in saved] == before
 
 
 def test_picker_keeps_seed_independent_of_wall_and_time_jump():
@@ -213,3 +251,22 @@ def test_visuals_run_only_on_request_and_are_reused(project):
     before = [p.stat().st_mtime_ns for p in (still, movie)]
     main(["run", "trial", "--render", "calibration", "follow"])
     assert [p.stat().st_mtime_ns for p in (still, movie)] == before
+
+
+def test_close_up_review_uses_the_imported_pose_and_refreshes_after_an_edit(project):
+    out, _ = project
+    cmd = ["run", "trial", "--render", "pose-follow"]
+    with pytest.raises(SystemExit, match="pose-follow needs a completed pose CSV"):
+        main(cmd)
+    table = landmarks()
+    table.to_csv("review.csv", index=False)
+    main(cmd + ["--poses", "review.csv"])
+    video = out / "pose-follow.mp4"
+    stamp, original = video.stat().st_mtime_ns, fingerprint(video)
+    assert not (out / "annotated.mp4").exists()
+    main(cmd)
+    assert video.stat().st_mtime_ns == stamp
+    table["left_hip_y"] += .08
+    table.to_csv("review.csv", index=False)
+    main(cmd + ["--poses", "review.csv"])
+    assert fingerprint(video) != original

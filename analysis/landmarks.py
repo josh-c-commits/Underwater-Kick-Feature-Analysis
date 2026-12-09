@@ -40,6 +40,9 @@ POSE_CONNECTIONS: List[Tuple[int, int]] = [
 
 DEFAULT_VISIBILITY_THRESHOLD = 0.5
 
+# Increment a backend's revision when its default extraction recipe changes.
+POSE_BACKENDS = {"mediapipe": 1, "tracked": 1}
+
 FIELDS = ("x", "y", "z", "visibility")
 
 # MediaPipe also returns pose_world_landmarks: the same 33 points in metres

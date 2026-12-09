@@ -16,7 +16,7 @@ import math
 import os
 from typing import List, Optional, Tuple
 
-from .landmarks import DEFAULT_VISIBILITY_THRESHOLD, LANDMARK_NAMES
+from .landmarks import DEFAULT_VISIBILITY_THRESHOLD, LANDMARK_NAMES, POSE_BACKENDS
 
 
 def _ensure_parent(path: str) -> str:
@@ -91,7 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--redo", action="append", choices=["normalize", "detect", "track", "pose", "analyze"],
                        default=[], help="force a computed stage; can be repeated")
     pose = p_run.add_mutually_exclusive_group()
-    pose.add_argument("--model", help="MediaPipe model file, e.g. when running on the PC")
+    pose.add_argument("--model", help="MediaPipe Pose Landmarker .task file")
+    backend_help = ("mediapipe runs the full detector, tracked runs the landmark model "
+                    "directly on the swimmer track using the CPU")
+    p_run.add_argument("--pose-backend", choices=POSE_BACKENDS, help=backend_help)
     pose.add_argument("--poses", help="import full-frame landmarks from this exact normalized clip")
     pose.add_argument("--defer-pose", action="store_true", help="finish metric tracking without running MediaPipe")
     wall = p_run.add_mutually_exclusive_group()
@@ -103,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--end-frame", type=int, help="optional last underwater measurement frame")
     p_run.add_argument("--step-seconds", type=float, default=1.0, help="initial time jump in the picker")
     p_run.add_argument("--render", nargs="+", default=[],
-                       choices=["calibration", "overlay", "spotlight", "follow", "pose"],
+                       choices=["calibration", "overlay", "spotlight", "follow", "pose", "pose-follow"],
                        help="write only these optional pictures or videos")
     p_run.add_argument("--accept-verified-clicks", action="store_true",
                        help="confirm you have checked saved inputs after a change of video/reference")
@@ -378,6 +381,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract.add_argument("input_video")
     p_extract.add_argument("csv_path")
     p_extract.add_argument("--model", required=True, help="path to pose_landmarker .task file")
+    p_extract.add_argument("--pose-backend", choices=POSE_BACKENDS, default="mediapipe",
+                           help=backend_help)
     p_extract.add_argument("--no-normalize", action="store_true",
                             help="skip the ffmpeg re-encode step")
     p_extract.add_argument("--boxes", default=None,
@@ -386,18 +391,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract.add_argument("--crop-size", type=int, nargs=2, metavar=("W", "H"), default=None,
                             help="fixed crop size (default: a square --crop-scale body lengths "
                                  "across)")
-    p_extract.add_argument("--crop-scale", type=float, default=2.0,
-                            help="with --boxes, the square crop's side in body lengths (default 2)")
-    p_extract.add_argument("--rotate-crop", choices=["none", "cw", "ccw", "auto"], default="none",
-                            help="turn each crop a quarter turn before detection; auto puts the "
-                                 "swimmer's head up. Worth trying both ways: the detector is "
-                                 "trained mostly on upright people")
+    p_extract.add_argument("--crop-scale", type=float,
+                            help="crop side in body lengths (mediapipe 2, tracked 1.25)")
+    p_extract.add_argument("--rotate-crop", choices=["none", "cw", "ccw", "auto"],
+                            help="auto turns the swimmer head up (default for tracked). "
+                                 "The mediapipe backend defaults to none.")
     p_extract.add_argument("--no-world", action="store_true",
                             help="skip pose_world_landmarks columns")
     p_extract.add_argument("--cpu", action=argparse.BooleanOptionalAction, default=False,
                             dest="use_cpu",
-                            help="use the CPU delegate instead of GPU. Some macOS builds abort "
-                                 "on either delegate; use run --defer-pose and continue on the PC")
+                            help="use the CPU delegate for the mediapipe backend. "
+                                 "The tracked backend always uses the CPU.")
 
     p_annotate = sub.add_parser("annotate", help="video + csv -> annotated video")
     p_annotate.add_argument("input_video")
@@ -1010,6 +1014,7 @@ def main(argv=None) -> None:
         export_video(args.input_video, pd.read_csv(args.boxes_csv), args.out_video, mode=args.mode,
                      width=args.width, zoom=args.zoom, hud=not args.no_hud,
                      calibration=_load_calibration(args.calibration, args.input_video))
+        print(f"Saved {args.out_video}")
 
     elif args.command == "body-length":
         _run_body_length(args)
@@ -1018,19 +1023,25 @@ def main(argv=None) -> None:
         from pathlib import Path
         from .cache import atomic_target, fingerprint, write_json
         from .pose_extraction import extract
+        if args.pose_backend == "tracked" and not args.boxes:
+            parser.error("--pose-backend tracked needs --boxes from the matching clip")
         with atomic_target(args.csv_path) as tmp:
             extract(
                 args.input_video, str(tmp), args.model,
                 normalize=not args.no_normalize, use_cpu=args.use_cpu, boxes_csv=args.boxes,
                 crop_size=tuple(args.crop_size) if args.crop_size else None,
                 include_world=not args.no_world, crop_scale=args.crop_scale,
-                turn=None if args.rotate_crop == "none" else args.rotate_crop,
+                turn=args.rotate_crop, backend=args.pose_backend,
             )
-        write_json(Path(args.csv_path).with_suffix(".json"),
-                   dict(version=1, video_sha256=fingerprint(args.input_video),
-                        boxes_sha256=fingerprint(args.boxes) if args.boxes else None,
-                        model_sha256=fingerprint(args.model), csv_sha256=fingerprint(args.csv_path),
-                        source="mediapipe"))
+        receipt = dict(version=1, video_sha256=fingerprint(args.input_video),
+                       boxes_sha256=fingerprint(args.boxes) if args.boxes else None,
+                       model_sha256=fingerprint(args.model), csv_sha256=fingerprint(args.csv_path),
+                       source=args.pose_backend, backend=args.pose_backend,
+                       backend_version=POSE_BACKENDS[args.pose_backend])
+        if args.crop_size or args.crop_scale is not None or args.rotate_crop or args.no_world:
+            receipt["extraction_options"] = dict(crop_size=args.crop_size, crop_scale=args.crop_scale,
+                                                  rotate_crop=args.rotate_crop, world=not args.no_world)
+        write_json(Path(args.csv_path).with_suffix(".json"), receipt)
         print(f"Pose CSV saved to: {args.csv_path}")
 
     elif args.command == "annotate":
@@ -1042,6 +1053,7 @@ def main(argv=None) -> None:
             args.output_video,
             visibility_threshold=args.visibility_threshold,
         )
+        print(f"Saved {args.output_video}")
 
     elif args.command == "rank-visibility":
         _validate_duration_args(args)

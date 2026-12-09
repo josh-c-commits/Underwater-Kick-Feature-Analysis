@@ -7,18 +7,20 @@ video. Frames are matched to CSV rows by the 'frame' column.
 
 from __future__ import annotations
 
-import os
-
 import cv2
 import pandas as pd
 
 from .landmarks import (
+    LANDMARK_NAMES,
     NUM_LANDMARKS,
     POSE_CONNECTIONS,
     DEFAULT_VISIBILITY_THRESHOLD,
     detect_column_style,
     landmark_columns,
 )
+
+# BGR colours for the two sides in a close-up review.
+SIDE_COLOURS = {"left": (35, 209, 255), "right": (255, 116, 225)}
 
 
 def _row_to_points(row, style, width, height, threshold):
@@ -48,6 +50,37 @@ def draw_landmarks(frame, points):
         cv2.circle(annotated, (x, y), 4, (0, 0, 255), -1)
         cv2.circle(annotated, (x, y), 4, (255, 255, 255), 1)
     return annotated
+
+
+def draw_pose_review(image, row, frame_size, crop, *, legend=True):
+    """Draw visible joints in the follow view using full-frame pose coordinates."""
+    x0, y0, w, h = crop
+    height, width = image.shape[:2]
+    points = _row_to_points(row, "named", *frame_size, DEFAULT_VISIBILITY_THRESHOLD)
+    # Omit the small clusters of face and finger points so they don't hide the swimmer.
+    joints = {i: (round((x-x0)*width/w), round((y-y0)*height/h))
+              for i, (x, y, _) in points.items() if i == 0 or 11 <= i <= 16 or i >= 23}
+    white = (245, 245, 245)
+    dark = (39, 28, 16)
+    for a, b in POSE_CONNECTIONS:
+        if a in joints and b in joints:
+            side = LANDMARK_NAMES[a].split("_")[0]
+            colour = SIDE_COLOURS[side] if LANDMARK_NAMES[b].startswith(side) else white
+            cv2.line(image, joints[a], joints[b], dark, 5, cv2.LINE_AA)
+            cv2.line(image, joints[a], joints[b], colour, 3, cv2.LINE_AA)
+    for i, point in joints.items():
+        colour = SIDE_COLOURS.get(LANDMARK_NAMES[i].split("_")[0], white)
+        cv2.circle(image, point, 6, dark, -1, cv2.LINE_AA)
+        cv2.circle(image, point, 4, colour, -1, cv2.LINE_AA)
+    if legend:
+        band = image[:50, :184 if joints else 410]
+        band[:] = (band * .28).astype("uint8")
+        for n, (side, colour) in enumerate(SIDE_COLOURS.items()):
+            origin = (18 + 88*n, 33)
+            cv2.putText(image, side.upper(), origin, cv2.FONT_HERSHEY_SIMPLEX, .7, colour, 2, cv2.LINE_AA)
+        if not joints:
+            cv2.putText(image, "No visible joints", (190, 33), cv2.FONT_HERSHEY_SIMPLEX,
+                        .7, white, 2, cv2.LINE_AA)
 
 
 def annotate(
@@ -103,5 +136,3 @@ def annotate(
     finally:
         vid_capture.release()
         out.release()
-
-    print(f"Annotated video saved to: {os.path.abspath(output_video)}")

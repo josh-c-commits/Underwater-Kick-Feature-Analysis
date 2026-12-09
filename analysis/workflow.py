@@ -16,6 +16,7 @@ from .association import Keyframe, keyframes_path, load_keyframes, merge_keyfram
 from .cache import Records, atomic_target, digest, fingerprint, read_json, write_json
 from .calibration import Calibration, calibration_path
 from .kicks import CYCLE_COLUMNS, PHASE_COLUMNS, measure_kicks, runs, validate_pose_frames
+from .landmarks import POSE_BACKENDS
 
 
 def clip_paths(name):
@@ -179,15 +180,16 @@ def collect_swim_inputs(video, video_hash, args, want_pose):
     return keys, events
 
 
-def pose_worker(video, boxes, model, target):
+def pose_worker(video, boxes, model, target, backend="mediapipe"):
     # Certain macOS builds abort inside native code, even with the CPU delegate.
     # Isolate that one call; a crash must not kill the run or publish a partial CSV.
     subprocess.run([sys.executable, "-m", "analysis", "extract", str(video), str(target),
-                    "--boxes", str(boxes), "--model", str(model), "--cpu", "--no-normalize"],
-                   check=True)
+                    "--boxes", str(boxes), "--model", str(model), "--pose-backend", backend,
+                    "--cpu", "--no-normalize"],
+                   check=True, stdout=subprocess.DEVNULL)
 
 
-def pose_input(video, boxes_path, boxes, out, model, imported, redo):
+def pose_input(video, boxes_path, boxes, out, model, imported, redo, backend="mediapipe"):
     path, receipt = out / "poses.csv", out / "poses.json"
     base = {"version": 1, "video_sha256": fingerprint(video), "boxes_sha256": fingerprint(boxes_path)}
     previous = read_json(receipt) if receipt.exists() else {}
@@ -207,30 +209,40 @@ def pose_input(video, boxes_path, boxes, out, model, imported, redo):
             with atomic_target(path) as tmp:
                 shutil.copyfile(csv, tmp)
         record = dict(base, csv_sha256=fingerprint(path), source="import")
-        if origin.get("model_sha256"):
-            record["model_sha256"] = origin["model_sha256"]
+        for key in ("model_sha256", "backend", "backend_version", "extraction_options"):
+            if key in origin:
+                record[key] = origin[key]
         if record != previous:
             write_json(receipt, record)
         return table, "available"
     model_hash = fingerprint(model) if model else None
     previous_matches = (path.is_file() and all(previous.get(k) == v for k, v in base.items())
                         and previous.get("csv_sha256") == fingerprint(path))
-    if (not redo and previous_matches
-            and (model is None or previous.get("model_sha256") == model_hash)):
+    # Version 1 receipts without a backend predate direct landmark inference.
+    same_recipe = (previous.get("backend", "mediapipe") == backend
+                   and previous.get("backend_version", 1) == POSE_BACKENDS[backend]
+                   and previous.get("model_sha256") == model_hash
+                   and not previous.get("extraction_options"))
+    if not redo and previous_matches and (model is None or same_recipe):
+        print(f"Reusing pose landmarks from {path}.")
         return pd.read_csv(path), "available"
     if model is None:
         return None, "deferred"
     try:
         with atomic_target(path) as tmp:
-            pose_worker(video, boxes_path, model, tmp)
+            print(f"Extracting pose landmarks with {backend}...", flush=True)
+            pose_worker(video, boxes_path, model, tmp, backend)
             table = pd.read_csv(tmp)
             validate_pose_frames(table, boxes)
     except subprocess.CalledProcessError:
-        if previous_matches:
+        if previous_matches and same_recipe:
             return pd.read_csv(path), "extraction_failed_previous_retained"
+        if previous_matches:
+            raise SystemExit(f"Extraction with {backend} failed. The previous pose and measurements "
+                             "are still available with their original settings.") from None
         return None, "extraction_failed"
     write_json(receipt, dict(base, csv_sha256=fingerprint(path), model_sha256=model_hash,
-                             source="mediapipe"))
+                             source=backend, backend=backend, backend_version=POSE_BACKENDS[backend]))
     return table, "available"
 
 
@@ -274,20 +286,23 @@ def write_measurements(out, boxes, poses, status, cal, fps, events, guard, excur
     write_json(out / "summary.json", summary)
 
 
-def render_requested(names, video, boxes, cal, out, records, have_pose, top):
+def render_requested(names, video, boxes, cal, out, records, poses, top):
     for name in dict.fromkeys(names):
-        if name == "pose" and not have_pose:
-            raise SystemExit("Pose is deferred: --render pose needs a completed pose CSV. "
+        needs_pose = name in ("pose", "pose-follow")
+        if needs_pose and poses is None:
+            raise SystemExit(f"Pose is deferred: --render {name} needs a completed pose CSV. "
                              "Metric tracking and the summary are saved.")
         target = out / {"calibration": "calibration.png", "pose": "annotated.mp4"}.get(name, name+".mp4")
-        inputs = [1, fingerprint(video)]
-        if name == "pose":
+        render_version = 2 if name in ("spotlight", "follow") else 1
+        inputs = [render_version, fingerprint(video)]
+        if needs_pose:
             inputs.append(fingerprint(out/"poses.csv"))
         else:
             inputs.extend([cal.to_dict(), top])
-            if name != "calibration":
-                inputs.append(fingerprint(out/"boxes.csv"))
+        if name not in ("calibration", "pose"):
+            inputs.append(fingerprint(out/"boxes.csv"))
         if records.current("render_"+name, inputs, [target]):
+            print(f"Reusing {target}")
             continue
         with atomic_target(target) as tmp:
             if name == "calibration":
@@ -304,7 +319,10 @@ def render_requested(names, video, boxes, cal, out, records, have_pose, top):
                 annotate(str(video), str(out/"poses.csv"), str(tmp))
             else:
                 from .export import export_video
-                export_video(str(video), boxes, str(tmp), mode=name, calibration=cal)
+                if name == "pose-follow":
+                    export_video(str(video), boxes, str(tmp), mode="follow", zoom=2.0, poses=poses)
+                else:
+                    export_video(str(video), boxes, str(tmp), mode=name, calibration=cal)
         records.done("render_"+name, inputs, [target])
         print(f"Saved {target}")
 
@@ -320,6 +338,12 @@ def run(args):
         model = settings_path.parent / settings["model"]
     if args.poses or args.defer_pose:
         model = None
+    backend = args.pose_backend or settings.get("pose_backend", "mediapipe")
+    if backend not in POSE_BACKENDS:
+        raise SystemExit("Set pose_backend to mediapipe or tracked in the settings file.")
+    if args.pose_backend and not model:
+        raise SystemExit("--pose-backend selects an inference method. Supply --model or configure "
+                         "KICK_POSE_MODEL. To reuse a saved pose, omit --pose-backend.")
     for path in (model, args.poses):
         if path and not Path(path).is_file():
             raise SystemExit(f"File not found: {path}")
@@ -364,7 +388,8 @@ def run(args):
     else:
         boxes = pd.read_csv(boxes_path, float_precision="round_trip")
         print("Reusing tracking.")
-    poses, status = pose_input(video, boxes_path, boxes, out, model, args.poses, "pose" in args.redo)
+    poses, status = pose_input(video, boxes_path, boxes, out, model, args.poses, "pose" in args.redo,
+                               backend=backend)
     outputs = [out / n for n in ("kinematics.csv", "kick_phases.csv", "kicks.csv", "summary.json")]
     inputs = [1, video_hash, fingerprint(boxes_path), fingerprint(cal_file), events, guard, excursion,
               status, fingerprint(out / "poses.csv") if poses is not None else None]
@@ -377,12 +402,17 @@ def run(args):
     print(f"Tracking: {q['tracked_pct']:.0f}% found, {q['filled_pct']:.0f}% filled, "
           f"{q['merged_pct']:.0f}% merged; longest loss/merge {q['longest_lost_or_merged_frames']} frames.")
     if status.startswith("extraction_failed"):
+        if backend == "tracked":
+            raise SystemExit("Tracked pose extraction failed. Metric tracking is saved. "
+                             "Check the model and LiteRT error above before retrying.")
         raise SystemExit("MediaPipe exited without completing. Metric tracking is saved; "
                          "resume on the PC with --model, or import its CSV with --poses.")
     if poses is None:
         print("Pose deferred. No individual kicks measured; resume with --model or --poses.")
     else:
         m = summary["pose_measurements"]
+        print(f"Usable {m['side']} hip and ankle in {m['hip_and_ankle_frames']}/{m['interval_frames']} "
+              f"measurement frames. Landmarks saved in {out / 'poses.csv'}.")
         print(f"Observed {m['upkicks']} upkicks, {m['downkicks']} downkicks, "
               f"{m['complete_cycles']} paired cycles. See {out / 'kick_phases.csv'}.")
-    render_requested(args.render, video, boxes, cal, out, records, poses is not None, top)
+    render_requested(args.render, video, boxes, cal, out, records, poses, top)

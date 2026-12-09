@@ -5,6 +5,7 @@ description = "Measure dolphin-kick kinematics from underwater video with classi
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
+    "ai-edge-litert>=2.4.1; python_version >= '3.10'",
     "matplotlib>=3.9.4",
     "mediapipe>=1.0.1",
     "opencv-python>=5.0.0.93",

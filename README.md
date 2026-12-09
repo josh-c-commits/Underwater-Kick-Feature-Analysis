@@ -18,7 +18,7 @@ turning pixels into metres through a wide lens and a flat port.
 | Swimmer tracking | Measured against hand labels on two clips: right swimmer on 72–84% of labelled frames from one click, mean speed 2–5% low (the box centre isn't the hip) |
 | Individual kick phases and cycle distance | Implemented from observed pose landmarks; tested on simulated motion, not yet validated against manually timed swims |
 | Distance and depth calibration | Lens model measured on two clips (same focal length within 0.5%); floor-line ruler and depth below the surface built, tested on exact synthetic geometry and on real floor lines; first calibration of a clip needs your clicks |
-| Pose landmarks (MediaPipe) | Extraction implemented; phase lag and amplitude analysis planned |
+| Pose landmarks | MediaPipe Tasks and experimental tracker-guided CPU extraction from the same model. Check hip and foot placement in the close-up video. |
 
 ## How it works
 
@@ -54,8 +54,10 @@ The reasoning behind each choice is in [docs/design.md](docs/design.md).
 
 ## Quickstart
 
-From the project root, with Python 3.9+, [uv](https://docs.astral.sh/uv/), ffmpeg
-and ffprobe on your PATH:
+Install [uv](https://docs.astral.sh/uv/), ffmpeg and ffprobe. Run these commands
+from the project root. The project pins Python 3.11 so `uv` installs the CPU
+runtime for tracker-guided poses. An older Python 3.9 environment will be
+recreated on the first sync.
 
 ```bash
 uv sync
@@ -79,19 +81,40 @@ supply its measured focal length at the normalized width as `lens_focal_px`.
 Set `--start-frame` / `--end-frame` once to restrict the analysis to the underwater
 interval. The frame used for seeding never sets the analysis start.
 
-**Continue on a PC.** Copy the **same normalized MP4** and its JSON, the clip's
-keyframes, calibration, any `data/events` file, and the **entire** `out/<clip>`
-directory (including `.cache`) with the project. Videos and `out/` are intentionally
-not in Git. Use the same model for comparisons. With the model file on the PC:
+### Extract and inspect poses
+
+Place the MediaPipe Pose Landmarker Full model at `models/pose_landmarker_full.task`
+or pass the path to your existing file. This command works from the start of a
+new clip or resumes a previous run.
 
 ```bash
-uv run python -m analysis run josh_front_01.mp4 --model models/pose_landmarker_full.task
+uv run python -m analysis run josh_front_01.mp4 --model models/pose_landmarker_full.task --pose-backend tracked --render pose-follow
 ```
 
-You can also set `KICK_POSE_MODEL` or a `model` path in the settings file once.
-With no model, `run` only uses previously verified pose results; it does not launch
-MediaPipe. `--defer-pose` explicitly disables inference even with a configured
-model. To bring landmarks back, copy the PC's `poses.csv` and `poses.json` together,
+The experimental `tracked` option runs the landmark model directly on the
+tracked swimmer using LiteRT on the CPU. It avoids starting the MediaPipe
+Tasks graph, which can crash on some Macs. The default `mediapipe` option
+uses the original person detector and landmark model. Changing the method,
+model, video or tracking results triggers fresh extraction.
+
+To make this a one-command workflow, add `"model": "models/pose_landmarker_full.task"`
+and `"pose_backend": "tracked"` to the existing [workflow.json](workflow.json).
+The model path is relative to that file. You can also override the path with
+`KICK_POSE_MODEL` or `--model`. After setup, run
+
+```bash
+uv run python -m analysis run josh_front_01.mp4
+```
+
+Add `--render pose-follow` for a zoomed view with the left side in yellow and
+the right side in pink, or `--render pose` for the full frame. Both videos are
+optional. With no model, `run` reuses verified landmarks when available.
+`--defer-pose` prevents new inference even with a configured model.
+
+**Moving between computers.** Copy the same normalized MP4 and its JSON, the
+clip's keyframes, calibration, any `data/events` file, and the entire `out/<clip>`
+directory (including `.cache`) with the project. Videos and `out/` are ignored
+by Git. To bring back only the poses, copy `poses.csv` and `poses.json` together,
 then use `uv run python -m analysis run josh_front_01.mp4 --poses path/to/poses.csv`.
 For an older CSV without a receipt, only import it if it came from that exact video;
 the importer checks the frame sequence but cannot prove its origin.
@@ -100,6 +123,8 @@ the importer checks the frame sequence but cannot prove its origin.
 
 | File | Reading it |
 |---|---|
+| `poses.csv` and `poses.json` | Full-frame landmarks and a record of the video, track, model, extraction method and CSV used for reuse checks. Missing poses have blank landmarks. |
+| `pose-follow.mp4` and `annotated.mp4` | Optional close-up and full-frame pose reviews. A blank skeleton means no joints passed the visibility check for that view. |
 | `kinematics.csv` | Calibrated track per frame. With pose, `hip_x_m`, `hip_depth_m`, `hip_speed_m_s` and ankle depth relative to the hip. Missing observations stay blank. |
 | `kick_phases.csv` | One row per upkick or downkick, including frame/time boundaries, duration, forward hip displacement, mean forward hip speed, ankle excursion and vertical ankle speed relative to the hip. Deltas compare consecutive observed phases of the **same kind**. |
 | `kicks.csv` | One row per uninterrupted down–up pair: phase IDs, duration, cadence, hip displacement, mean forward speed and changes from the preceding adjacent cycle. |
@@ -130,6 +155,9 @@ See [filming guidance](docs/filming.md) for setting up the camera and pool marks
 
 ## Known limitations
 
+- A pose can pass the visibility check with a foot in the wrong place. This
+  happens even on some well-tracked frames of the back swim. Review the legs
+  before interpreting kick timing or comparing speeds.
 - When another swimmer overlaps the subject in the image, the two merge into one blob
   and the position is pulled toward the other person. Suspected merges are flagged
   and excluded from pose-based phase measurements.
@@ -168,6 +196,8 @@ cropping and the command-line interface.
 | `analysis/export.py` | Spotlight and follow videos of the swimmer |
 | `analysis/pointpicker.py` | Zoomable click windows for seeding, calibration and labelling |
 | `analysis/pose_extraction.py` | MediaPipe landmarks on square, smoothed, optionally upright crops |
+| `analysis/tracked_pose.py` | CPU inference on a tracked crop using the landmark network inside a Pose Landmarker model |
+| `analysis/annotate.py` | Full-frame and close-up landmark overlays |
 | `analysis/frames.py` | Video reading and background compositing |
 | `analysis/cli.py` | Command-line interface |
 | `analysis/workflow.py` and `analysis/cache.py` | Clip setup, resuming computed stages, and portable input/output fingerprints |

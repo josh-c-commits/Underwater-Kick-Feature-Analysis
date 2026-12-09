@@ -154,7 +154,8 @@ with them. Both follow the smoothed, gap-filled path the speed is measured on. T
 follow camera's path is smoothed over ±0.3 s, centred in time so it doesn't lag, and
 carried straight across frames with no position. The oval's colour shows whether the
 position was detected, filled, merged or a keyframe, and a line at the bottom gives
-time, status and speed. Frames are piped to ffmpeg as H.264, so the files play in
+time, status and speed. When the position is lost, both views stay in colour and
+the spotlight oval disappears. Frames are piped to ffmpeg as H.264, so the files play in
 QuickTime.
 
 **Pose extraction.** MediaPipe's pose model works in two stages. A person detector
@@ -175,7 +176,19 @@ tracked swimmer and converts the landmarks back to full-frame coordinates:
   the one whose visible landmarks sit nearest the tracked swimmer is saved.
 - *Optionally turned upright* (`--rotate-crop auto` puts the head up). The detector
   is trained mostly on upright people; landmarks, world landmarks included, are
-  turned back before saving. Whether turning helps is for the first real run to show.
+  turned back before saving.
+
+**Tracker-guided poses.** With `--pose-backend tracked`, the existing track
+locates the swimmer. LiteRT runs the landmark network from the same `.task` file
+once per available crop on the CPU. The default square spans 1.25 times the
+larger smoothed box dimension. If that dimension drops below half the typical
+swimmer width, use the median width of clean tracks to avoid cropping to a
+single limb. Turn the swimmer head-up using travel direction, resize to 256 × 256
+RGB, and scale to [0, 1]. Accept a pose at presence ≥0.6, undo the turn for
+image and hip-centred 3D points, and save the first 33 joints. Frames without
+a crop or accepted pose retain a blank row. This path has no temporal pose
+tracker. The per-side `pose-follow` overlay helps reveal discontinuities and
+misplaced feet that a high visibility score can miss.
 
 ## Camera stabilization
 

@@ -12,18 +12,15 @@ import csv
 import os
 import shutil
 import tempfile
-
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Dict, Optional, Sequence, Tuple
 
 import cv2
-import mediapipe as mp
 import numpy as np
 import pandas as pd
-from mediapipe.tasks import python
-from mediapipe.tasks.python import vision
 
-from .landmarks import named_header, NUM_LANDMARKS
+from .landmarks import named_header, NUM_LANDMARKS, POSE_BACKENDS
 from .normalize import normalize_video, read_clip_info
 from .tracking import crop_to_frame_norm, fixed_box
 
@@ -86,6 +83,7 @@ def crop_windows(
     frame_height: int,
     crop_size: Optional[Tuple[int, int]] = None,
     scale: float = 2.0,
+    adaptive: bool = False,
 ) -> Dict[int, Tuple[int, int, int, int]]:
     """
     The crop (x, y, w, h) to run pose detection on, for every frame that has
@@ -98,23 +96,48 @@ def crop_windows(
     Centred on the smoothed path the follow camera uses, not each frame's raw
     centroid: in video mode MediaPipe looks for the person where they were in
     the previous frame, which a crop jumping with centroid jitter defeats.
+
+    Direct landmark inference uses an adaptive square around the smoothed
+    body dimensions. An explicit crop size overrides either sizing method.
     """
-    from .export import camera_track, swimmer_path
+    from .export import camera_track, swimmer_path, typical_width
 
     path = swimmer_path(boxes, fps)
-    if crop_size is None:
+    if not np.isfinite(scale) or scale <= 0 or (crop_size and min(crop_size) <= 0):
+        raise ValueError("Crop dimensions and scale must be positive.")
+    if adaptive and crop_size is not None:
+        if crop_size[0] != crop_size[1]:
+            raise ValueError("Tracked pose requires a square --crop-size.")
+        # Clipping each axis independently would stretch the swimmer on resize.
+        side = min(crop_size[0], frame_width, frame_height)
+        crop_size = (side, side)
+    elif adaptive:
+        body_width = typical_width(path)
+    elif crop_size is None:
         clean = path["status"].isin(["detected", "keyframe"]).to_numpy()
         widths = boxes.loc[clean, "box_w"].dropna() if "box_w" in boxes else pd.Series(dtype=float)
         if widths.empty:
             raise RuntimeError("No tracked boxes to size the crop from; pass crop_size.")
-        side = int(round(min(scale * float(widths.quantile(0.75)), frame_width, frame_height)))
+        side = max(1, round(min(scale * float(widths.quantile(0.75)), frame_width, frame_height)))
         crop_size = (side, side)
     centre_x, centre_y = camera_track(path, fps)
     windows = {}
-    for frame, status, cx, cy in zip(path["frame"], path["status"], centre_x, centre_y):
-        if status != "lost":
-            windows[int(frame)] = fixed_box(float(cx), float(cy), crop_size[0], crop_size[1],
-                                            frame_width, frame_height)
+    for row, cx, cy in zip(path.itertuples(), centre_x, centre_y):
+        if row.status == "lost":
+            continue
+        if crop_size is None:
+            extent = max(row.w, row.h)
+            # Near the surface motion may only outline a foot or hip. Reacquire
+            # at body scale instead of passing a single limb to the network.
+            if extent < body_width / 2:
+                extent = body_width
+            if not np.isfinite(extent) or extent <= 0:
+                continue
+            side = max(1, round(min(scale * extent, frame_width, frame_height)))
+            size = (side, side)
+        else:
+            size = crop_size
+        windows[int(row.frame)] = fixed_box(float(cx), float(cy), *size, frame_width, frame_height)
     return windows
 
 
@@ -196,6 +219,41 @@ def _target(boxes: pd.DataFrame, frame: int, box: Tuple[int, int, int, int]) -> 
     return (0.5, 0.5)
 
 
+@contextmanager
+def _detector(backend, model_path, num_poses, min_detection, min_presence, min_tracking, use_cpu,
+              include_world):
+    if backend == "tracked":
+        from .tracked_pose import TrackedPose
+
+        network = TrackedPose(model_path, min_presence, include_world)
+        yield lambda rgb, timestamp_ms: network.detect(rgb)
+        return
+
+    # Keep the native MediaPipe graph (including Metal initialization) out of
+    # the tracked path. Some macOS builds abort even with the CPU delegate.
+    import mediapipe as mp
+    from mediapipe.tasks import python
+    from mediapipe.tasks.python import vision
+
+    delegate = python.BaseOptions.Delegate.CPU if use_cpu else python.BaseOptions.Delegate.GPU
+    options = vision.PoseLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path=model_path, delegate=delegate),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=num_poses,
+        min_pose_detection_confidence=min_detection,
+        min_pose_presence_confidence=min_presence,
+        min_tracking_confidence=min_tracking,
+        output_segmentation_masks=False,
+    )
+    with vision.PoseLandmarker.create_from_options(options) as landmarker:
+        def detect(rgb, timestamp_ms):
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            result = landmarker.detect_for_video(image, timestamp_ms)
+            return result.pose_landmarks or [], result.pose_world_landmarks or []
+
+        yield detect
+
+
 def extract(
     input_video: str,
     csv_path: str,
@@ -209,33 +267,48 @@ def extract(
     boxes_csv: Optional[str] = None,
     crop_size: Optional[Tuple[int, int]] = None,
     include_world: bool = True,
-    crop_scale: float = 2.0,
+    crop_scale: Optional[float] = None,
     turn: Optional[str] = None,
+    backend: str = "mediapipe",
 ) -> None:
     """
     Run pose detection on input_video and write results to csv_path.
 
     boxes_csv: output of `track`. When given, each frame is cropped to a
-    fixed-size window around the tracked centroid before detection, and the
+    window around the tracked centroid before detection, and the
     resulting landmarks are converted back to full-frame coordinates. This is
     what makes MediaPipe viable here at all: the swimmer is ~0.3% of the frame,
     and MediaPipe's person detector sees the whole frame downscaled to a few
     hundred pixels, so uncropped the subject is only a handful of pixels wide
     and detection never fires.
 
-    crop_size: (width, height) of that window, fixed for the whole clip so
-    landmark coordinates stay comparable frame to frame. By default a square
-    `crop_scale` body lengths across (see crop_windows).
+    crop_size: optional (width, height) to use for the whole clip. Otherwise
+    use a square `crop_scale` body lengths across (see crop_windows).
 
     turn: "cw" or "ccw" turns each crop a quarter turn before detection, and
     "auto" picks the way that puts the swimmer's head up. MediaPipe's detector
     is trained mostly on upright people; whether turning helps a horizontal
     swimmer is worth testing both ways. Landmarks are turned back before saving.
 
-    With boxes_csv, MediaPipe looks for up to two people and the one nearest the
-    tracked swimmer is kept.
+    The default MediaPipe graph looks for up to two people with boxes_csv.
+    The tracked backend runs the landmark network directly on a head-up crop
+    sized to 1.25 times the swimmer's smoothed extent in each frame.
     """
+    if backend not in POSE_BACKENDS:
+        raise ValueError(f"Unknown pose backend: {backend}")
+    tracked = backend == "tracked"
+    if tracked and boxes_csv is None:
+        raise ValueError("--pose-backend tracked requires --boxes from the matching video.")
+    if crop_scale is None:
+        crop_scale = 1.25 if tracked else 2.0
+    if turn is None and tracked:
+        turn = "auto"
+    if turn == "none":
+        turn = None
+    if turn == "auto" and boxes_csv is None:
+        raise ValueError("--rotate-crop auto needs --boxes to determine swim direction.")
     tmp_dir = None
+    vid_capture = None
     try:
         # A clip with a sidecar has already been through normalize-video.
         if normalize and read_clip_info(input_video) is None:
@@ -254,30 +327,6 @@ def extract(
             print("Warning: FPS read as invalid, defaulting to 30.")
             fps = 30.0
 
-        # On macOS, the Tasks API's GPU/Metal delegate path
-        # (DrishtiMetalHelper) is known to hard-crash with
-        # "Check failed: service_ Service is unavailable." on some
-        # setups (see google-ai-edge/mediapipe#5568), so use_cpu
-        # defaults to True. Only set use_cpu=False if you've confirmed
-        # GPU actually works on your machine.
-        delegate = (
-            python.BaseOptions.Delegate.CPU if use_cpu
-            else python.BaseOptions.Delegate.GPU
-        )
-        base_options = python.BaseOptions(
-            model_asset_path=model_path,
-            delegate=delegate,
-        )
-        options = vision.PoseLandmarkerOptions(
-            base_options=base_options,
-            running_mode=vision.RunningMode.VIDEO,
-            num_poses=max(num_poses, 2) if boxes_csv is not None else num_poses,
-            min_pose_detection_confidence=min_pose_detection_confidence,
-            min_pose_presence_confidence=min_pose_presence_confidence,
-            min_tracking_confidence=min_tracking_confidence,
-            output_segmentation_masks=False,
-        )
-
         frame_width = int(vid_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
         frame_height = int(vid_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
@@ -285,14 +334,20 @@ def extract(
         windows: Dict[int, Tuple[int, int, int, int]] = {}
         if boxes_csv is not None:
             table = pd.read_csv(boxes_csv)
+            if tracked and not np.array_equal(table["frame"], np.arange(1, len(table) + 1)):
+                raise ValueError("Tracking must contain one row per frame, in order starting at 1.")
             if not table["found"].any():
                 raise RuntimeError(f"{boxes_csv} has no tracked frames to crop around.")
-            windows = crop_windows(table, fps, frame_width, frame_height, crop_size, crop_scale)
+            windows = crop_windows(table, fps, frame_width, frame_height, crop_size, crop_scale,
+                                   adaptive=tracked)
+            if not windows:
+                raise ValueError("No usable tracked crop. Check the track or supply --crop-size.")
             boxes = table.set_index("frame")
             if turn == "auto":
                 turn = choose_turn(table)
-            size = next(iter(windows.values()))[2:]
-            print(f"Cropping to {size[0]}x{size[1]} around the smoothed track"
+            width, height = next(iter(windows.values()))[2:]
+            size = "adaptive squares" if tracked and crop_size is None else f"{width}x{height}"
+            print(f"Cropping to {size} around the smoothed track"
                   + (f", turned {'clockwise' if turn == 'cw' else 'anticlockwise'}" if turn else "")
                   + f"; {len(windows)} of {len(table)} frames have a position to crop around.")
 
@@ -300,7 +355,9 @@ def extract(
             writer = csv.writer(csv_file)
             writer.writerow(named_header(world=include_world, box=boxes is not None))
 
-            with vision.PoseLandmarker.create_from_options(options) as landmarker:
+            with _detector(backend, model_path, max(num_poses, 2) if boxes is not None else num_poses,
+                           min_pose_detection_confidence, min_pose_presence_confidence,
+                           min_tracking_confidence, use_cpu, include_world) as detect:
                 frame_count = 0
                 while True:
                     success, frame = vid_capture.read()
@@ -318,18 +375,14 @@ def extract(
                             )
                             continue
                         region = frame[box[1]:box[1] + box[3], box[0]:box[0] + box[2]]
-                        region = turn_image(region, turn)
                     else:
                         region = frame
 
-                    rgb_frame = cv2.cvtColor(np.ascontiguousarray(region), cv2.COLOR_BGR2RGB)
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+                    rgb_frame = cv2.cvtColor(turn_image(region, turn), cv2.COLOR_BGR2RGB)
                     timestamp_ms = int((frame_count / fps) * 1000)
-                    result = landmarker.detect_for_video(mp_image, timestamp_ms)
-
-                    poses = [unturn_landmarks(pose, turn) for pose in (result.pose_landmarks or [])]
-                    worlds = [unturn_world(pose, turn)
-                              for pose in (result.pose_world_landmarks or [])]
+                    raw_poses, raw_worlds = detect(rgb_frame, timestamp_ms)
+                    poses = [unturn_landmarks(pose, turn) for pose in raw_poses]
+                    worlds = [unturn_world(pose, turn) for pose in raw_worlds]
                     chosen = 0 if poses else None
                     if box is not None and len(poses) > 1:
                         chosen = pick_pose(poses, _target(boxes, frame_count, box), box[2:])
@@ -341,9 +394,10 @@ def extract(
                                   frame_width, frame_height, include_world)
                     )
 
-        vid_capture.release()
+        if tracked and frame_count != len(boxes):
+            raise ValueError(f"Decoded {frame_count} frames but tracking has {len(boxes)} rows.")
     finally:
+        if vid_capture is not None:
+            vid_capture.release()
         if tmp_dir and os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    print(f"CSV saved to: {os.path.abspath(csv_path)}")

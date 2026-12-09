@@ -13,12 +13,11 @@ Positions come from analysis.kinematics, so the oval and the camera follow the
 same smoothed, gap-filled path the speed is measured on. The oval's colour says
 how each frame's position was obtained: detected, filled in across a gap, merged
 with another swimmer, or a keyframe click; a frame with no position at all is
-left grey and labelled lost.
+shown in colour without an oval and labelled lost.
 """
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from fractions import Fraction
@@ -31,6 +30,7 @@ import pandas as pd
 from .analysis import camera_path, direction_of_travel, kinematics
 from .frames import fps as video_fps
 from .frames import frame_count, frame_size, iter_frames
+from .tracking import fixed_box
 
 # BGR
 STATUS_COLOURS = {
@@ -94,6 +94,12 @@ def swimmer_path(boxes: pd.DataFrame, fps: float, calibration=None) -> pd.DataFr
     })
 
 
+def typical_width(path: pd.DataFrame) -> float:
+    """Typical swimmer width, excluding interpolations and merged swimmers."""
+    widths = path.loc[path["status"].isin(["detected", "keyframe"]), "w"].dropna()
+    return float(widths.median()) if len(widths) else float("nan")
+
+
 def camera_track(path: pd.DataFrame, fps: float, smooth_seconds: float = 0.3) -> Tuple[np.ndarray, np.ndarray]:
     """
     Where the follow camera points on each frame: the swimmer's path, carried
@@ -126,11 +132,12 @@ def spotlight(frame: np.ndarray, centre, size, colour, brightness: float = 0.55,
               margin: float = 1.4, feather: float = 0.3) -> np.ndarray:
     """
     The frame greyed out except a soft-edged oval around `centre`, `margin` times
-    the box `size` (w, h), outlined in `colour`. With no centre, all grey.
+    the box `size` (w, h), outlined in `colour`. Show the source if the track is lost.
     """
+    if (centre is None or size is None or not np.all(np.isfinite(centre))
+            or not np.all(np.isfinite(size))):
+        return frame.copy()
     out = greyed(frame, brightness)
-    if centre is None or not np.all(np.isfinite(centre)) or not np.all(np.isfinite(size)):
-        return out
     height, width = frame.shape[:2]
     cx, cy = centre
     a = max(0.5 * size[0] * margin, 8.0)
@@ -153,13 +160,22 @@ def spotlight(frame: np.ndarray, centre, size, colour, brightness: float = 0.55,
     return out
 
 
-def follow_crop(frame: np.ndarray, centre, crop_size: Tuple[int, int]) -> np.ndarray:
-    """The crop_size (w, h) window centred on `centre`, slid inward at the frame's edges."""
+def follow_crop(frame: np.ndarray, centre, crop_size: Tuple[int, int], *,
+                output_size=None, pose=None, hud=True) -> np.ndarray:
+    """Slide the view inward at frame edges and project any pose into that exact view."""
     height, width = frame.shape[:2]
-    cw, ch = crop_size
-    x0 = int(round(min(max(centre[0] - cw / 2, 0), width - cw)))
-    y0 = int(round(min(max(centre[1] - ch / 2, 0), height - ch)))
-    return frame[y0:y0 + ch, x0:x0 + cw]
+    box = fixed_box(*centre, *crop_size, width, height)
+    x0, y0, cw, ch = box
+    view = frame[y0:y0 + ch, x0:x0 + cw]
+    if output_size:
+        view = cv2.resize(view, output_size, interpolation=(
+            cv2.INTER_AREA if cw >= output_size[0] else cv2.INTER_CUBIC))
+    if pose is not None:
+        from .annotate import draw_pose_review
+        if not output_size:
+            view = view.copy()
+        draw_pose_review(view, pose, (width, height), box, legend=hud)
+    return view
 
 
 def draw_hud(image: np.ndarray, text: str, colour) -> None:
@@ -231,6 +247,7 @@ def export_video(
     calibration=None,
     hud: bool = True,
     progress: bool = True,
+    poses: Optional[pd.DataFrame] = None,
 ) -> str:
     """
     Write the spotlight or follow video of a tracked clip.
@@ -241,18 +258,28 @@ def export_video(
     """
     if mode not in ("spotlight", "follow"):
         raise ValueError("mode must be 'spotlight' or 'follow'")
+    if poses is not None:
+        from .kicks import validate_pose_frames
+        if mode != "follow":
+            raise ValueError("A pose overlay needs the follow view.")
+        validate_pose_frames(poses, boxes)
+        poses = poses.set_index("frame")
     rate = video_fps(video_path)
     frame_w, frame_h = frame_size(video_path)
     total = frame_count(video_path)
     path = swimmer_path(boxes, rate, calibration).set_index("frame", drop=False)
+    length = typical_width(path)
+    if not np.isfinite(length):
+        length = 0.05 * frame_w
 
     if mode == "spotlight":
+        # Near the surface the tracker can follow just a hip or a foot.
+        # Keep the oval wide enough to show the swimmer around that point.
+        path["w"] = path["w"].clip(lower=length)
         out_w = _even(min(width or 1920, frame_w))
         out_h = _even(frame_h * out_w / frame_w)
         scale = out_w / frame_w
     else:
-        clean = path.loc[path["status"].isin(["detected", "keyframe"]), "w"]
-        length = float(np.nanmedian(clean)) if len(clean) else 0.05 * frame_w
         out_w = _even(width or 1280)
         out_h = _even(out_w * 9 / 16)
         crop_w = int(min(max(zoom * length, 64), frame_w))
@@ -279,12 +306,14 @@ def export_video(
                 centre = camera.get(number)
                 if centre is None:  # past the end of the tracking table
                     centre = (cam_x[-1], cam_y[-1])
-                image = cv2.resize(follow_crop(frame, centre, (crop_w, crop_h)), (out_w, out_h),
-                                   interpolation=cv2.INTER_AREA if crop_w >= out_w else cv2.INTER_CUBIC)
-                if status == "lost":
-                    image = greyed(image, 0.8)
+                pose = poses.loc[number] if poses is not None and number in poses.index else None
+                image = follow_crop(frame, centre, (crop_w, crop_h), output_size=(out_w, out_h),
+                                    pose=pose, hud=hud)
             if hud:
-                text = hud_text(row, rate) if row is not None else f"frame {number}   lost"
+                if poses is not None:
+                    text = f"{(number-1)/rate:.2f} s   frame {number}   track {status}"
+                else:
+                    text = hud_text(row, rate) if row is not None else f"frame {number}   lost"
                 draw_hud(image, text, colour)
             writer.write(image)
             if progress and (number % 30 == 0 or number == total):
@@ -294,5 +323,4 @@ def export_video(
         writer.close()
     if progress:
         print()
-    print(f"{mode.capitalize()} video saved to: {os.path.abspath(out_video)}")
     return out_video

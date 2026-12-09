@@ -63,7 +63,7 @@ def test_spotlight_keeps_the_swimmer_and_greys_the_rest():
     assert tuple(out[100, 200]) == (200, 120, 40), "the swimmer keeps its colour"
     corner = out[5, 5]
     assert corner[0] == corner[1] == corner[2] and corner[0] < 120, "elsewhere grey and dimmed"
-    assert len(set(spotlight(frame, None, None, (0, 255, 0))[100, 200])) == 1, "lost: all grey"
+    assert np.array_equal(spotlight(frame, None, None, (0, 255, 0)), frame)
 
 
 def test_follow_crop_slides_inward_at_the_edges():
@@ -71,6 +71,34 @@ def test_follow_crop_slides_inward_at_the_edges():
     crop = follow_crop(frame, (5, 50), (40, 20))
     assert crop.shape == (20, 40)
     assert np.array_equal(crop, frame[40:60, 0:40])
+
+
+def test_pose_follow_maps_sides_into_the_resized_view_at_the_edge():
+    from analysis.annotate import SIDE_COLOURS
+
+    frame = np.zeros((200, 400, 3), np.uint8)
+    pose = {"left_hip_x": .05, "left_hip_y": .5, "left_hip_visibility": .9,
+            "right_hip_x": .15, "right_hip_y": .5, "right_hip_visibility": .9,
+            "left_ankle_x": .20, "left_ankle_y": .5, "left_ankle_visibility": .25}
+    view = follow_crop(frame, (5, 100), (100, 80), output_size=(200, 160), pose=pose, hud=False)
+    assert tuple(view[80, 40]) == SIDE_COLOURS["left"]
+    assert tuple(view[80, 120]) == SIDE_COLOURS["right"]
+    assert not view[80, 160].any() and not frame.any()
+
+
+@pytest.mark.parametrize("mode", ["spotlight", "follow"])
+def test_lost_frames_retain_colour(tmp_path, mode):
+    from conftest import write_video
+
+    blue = np.full((160, 320, 3), (200, 120, 40), np.uint8)
+    video = write_video(tmp_path / "blue.mp4", [blue] * 40)
+    boxes = table(lost=range(11, 41))
+    assert swimmer_path(boxes, FPS).iloc[-1].status == "lost"
+    out = export_video(video, boxes, str(tmp_path / "review.mp4"), mode=mode,
+                       width=320, progress=False)
+    last = read_all(out)[-1]
+    b, _, r = last[20, 150]
+    assert int(b) - int(r) > 100
 
 
 # ---------- end to end ----------
@@ -101,6 +129,16 @@ def test_spotlight_video(tmp_path, tracked):
     x = 52 + 6 * 19  # the square's centre on frame 20
     assert frames[19][92, x].mean() < 60, "the swimmer shows through"
     assert 80 < frames[19][20, 300].mean() < 140, "the background is dimmed (200 -> ~110)"
+
+
+def test_spotlight_stays_wide_when_only_a_fragment_is_tracked(tmp_path, tracked):
+    video, boxes = tracked
+    boxes.loc[boxes.frame > 30, "box_w"] = 4.0
+    out = export_video(video, boxes, str(tmp_path / "fragment.mp4"), width=320, progress=False)
+    last = read_all(out)[-1]
+    # Water just beyond the square should still be inside the lit oval.
+    edge = round(boxes.iloc[-1].centroid_x) + 15
+    assert last[92, edge].mean() > 165
 
 
 def test_follow_video_keeps_the_swimmer_in_the_middle(tmp_path, tracked):
