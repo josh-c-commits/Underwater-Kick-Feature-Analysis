@@ -10,8 +10,12 @@ wheels/
 .venv
 
 # Source/sample videos and their derived outputs -- local data, not code
-*.mov
-*.mp4
+*.[mM][oO][vV]
+*.[mM][pP]4
+*.m4v
+*.avi
+*.task
+*.tflite
 
 # Derived per-clip artifacts (boxes, kinematics, contact sheets): all
 # reproducible from data/ plus a calibration, so not worth versioning.
@@ -23,3 +27,6 @@ out/
 
 # macOS
 .DS_Store
+
+# Local session notes. The project decisions live in docs/measurement-decisions.md.
+/docs/implementation-handoff.md

@@ -47,22 +47,33 @@ class TrackedPose:
             raise ValueError("Unexpected Pose Landmarker output tensors in the .task file.") from exc
         self.min_presence = min_presence
 
-    def detect(self, rgb: np.ndarray):
+    def infer_raw(self, rgb: np.ndarray):
+        """One invocation, with no presence or visibility filtering."""
+
         image = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
         self.interpreter.set_tensor(self.input_index, image[None].astype(np.float32) / 255.0)
         self.interpreter.invoke()
         get = self.interpreter.get_tensor
         score = get(self.presence_index).item()
-        if not np.isfinite(score) or score < self.min_presence:
-            return [], []
+        raw = get(self.landmark_index).reshape(39, 5)
+        world = get(self.world_index).reshape(39, 3) if self.world_index is not None else None
+        return score, raw, world
 
+    @staticmethod
+    def landmarks(raw):
         # The final six points are internal to the model. Its pose score is a
         # probability, whereas each joint's visibility is a logit.
-        raw = get(self.landmark_index).reshape(39, 5)[:NUM_LANDMARKS]
-        pose = [SimpleNamespace(x=x, y=y, z=z, visibility=v)
+        raw = raw[:NUM_LANDMARKS]
+        return [SimpleNamespace(x=x, y=y, z=z, visibility=v)
                 for (x, y, z), v in zip(raw[:, :3].astype(float) / 256, expit(raw[:, 3].astype(float)))]
+
+    def detect(self, rgb: np.ndarray):
+        score, raw, world = self.infer_raw(rgb)
+        if not np.isfinite(score) or score < self.min_presence:
+            return [], []
+        pose = self.landmarks(raw)
         worlds = []
-        if self.world_index is not None:
-            xyz = get(self.world_index).reshape(39, 3)[:NUM_LANDMARKS]
+        if world is not None:
+            xyz = world[:NUM_LANDMARKS]
             worlds.append([SimpleNamespace(x=x, y=y, z=z) for x, y, z in xyz])
         return [pose], worlds

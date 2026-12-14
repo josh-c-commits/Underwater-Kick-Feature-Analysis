@@ -165,12 +165,12 @@ def test_native_abort_keeps_tracking_and_never_commits_partial_pose(project, mon
     out, _ = project
     Path("model.task").write_bytes(b"dummy")
 
-    def abort(video, boxes, model, target, backend):
+    def abort(video, boxes, model, target, backend, *, redo=False):
         Path(target).write_text("partial")
         raise subprocess.CalledProcessError(134, "extract")
 
     monkeypatch.setattr(workflow, "pose_worker", abort)
-    with pytest.raises(SystemExit, match="resume on the PC"):
+    with pytest.raises(SystemExit, match="Stable pose extraction failed"):
         main(["run", "trial", "--model", "model.task"])
     assert not (out/"poses.csv").exists() and not (out/"poses.json").exists()
     assert read_json(out/"summary.json")["pose_status"] == "extraction_failed"
@@ -182,28 +182,33 @@ def test_pose_cache_distinguishes_backends_and_survives_a_failed_switch(project,
     Path("model.task").write_bytes(b"dummy")
     calls = []
 
-    def infer(video, boxes, model, target, backend):
+    def infer(video, boxes, model, target, backend, *, redo=False):
         calls.append(backend)
         landmarks().to_csv(target, index=False)
 
     monkeypatch.setattr(workflow, "pose_worker", infer)
     args = ["run", "trial", "--model", "model.task"]
-    main(args)
+    original = args + ["--pose-backend", "mediapipe"]
+    main(original)
     receipt = out / "poses.json"
     legacy = read_json(receipt)
     del legacy["backend"], legacy["backend_version"]
     write_json(receipt, legacy)
-    main(args)
+    main(original)
     assert calls == ["mediapipe"]
+    main(args)
+    main(args)
+    assert calls == ["mediapipe", "stable"]
+    assert read_json(receipt)["extraction_options"]["color"] == "mild"
     main(args + ["--pose-backend", "tracked"])
     settings = read_json("workflow.json")
     settings["pose_backend"] = "tracked"
     write_json("workflow.json", settings)
     main(args)
-    assert calls == ["mediapipe", "tracked"]
+    assert calls == ["mediapipe", "stable", "tracked"]
     assert read_json(receipt)["backend"] == "tracked"
 
-    def fail(video, boxes, model, target, backend):
+    def fail(video, boxes, model, target, backend, *, redo=False):
         Path(target).write_text("incomplete")
         raise subprocess.CalledProcessError(1, "extract")
 
@@ -213,6 +218,30 @@ def test_pose_cache_distinguishes_backends_and_survives_a_failed_switch(project,
     with pytest.raises(SystemExit, match="previous pose"):
         main(args + ["--pose-backend", "mediapipe"])
     assert [fingerprint(p) for p in saved] == before
+
+
+def test_stable_rerun_respects_receipt_and_explicit_redo(project, monkeypatch):
+    out, _ = project
+    Path("model.task").write_bytes(b"dummy")
+    calls = []
+
+    def infer(video, boxes, model, target, backend, *, redo=False):
+        calls.append((backend, redo))
+        landmarks().to_csv(target, index=False)
+
+    monkeypatch.setattr(workflow, "pose_worker", infer)
+    args = ["run", "trial", "--model", "model.task"]
+    main(args)
+    main(args + ["--redo", "analyze"])
+    main(["run", "trial", "--defer-pose"])
+    assert calls == [("stable", False)]
+    record = read_json(out / "poses.json")
+    record["extraction_options"]["presence"] = .3
+    write_json(out / "poses.json", record)
+    main(args)
+    main(args + ["--redo", "pose"])
+    assert calls == [("stable", False), ("stable", False), ("stable", True)]
+    assert read_json(out / "poses.json")["extraction_options"]["presence"] == .6
 
 
 def test_picker_keeps_seed_independent_of_wall_and_time_jump():
@@ -270,3 +299,101 @@ def test_close_up_review_uses_the_imported_pose_and_refreshes_after_an_edit(proj
     table.to_csv("review.csv", index=False)
     main(cmd + ["--poses", "review.csv"])
     assert fingerprint(video) != original
+
+
+def test_turn_review_profile_and_reuse(project, monkeypatch):
+    out, _ = project
+    settings = read_json("workflow.json")
+    settings["swimmers"] = {"test": {"height_m": 1.86}}
+    write_json("workflow.json", settings)
+    landmarks().to_csv("review.csv", index=False)
+    main(["run", "trial", "--poses", "review.csv", "--swimmer", "test", "--side", "left"])
+    recipe = Path("data/events/trial.json")
+    assert read_json(recipe)["swimmer"] == "test"
+    assert read_json(out/"summary.json")["pose_measurements"]["height_m"] == 1.86
+    stamps = [(out/n).stat().st_mtime_ns for n in ("poses.csv", "boxes.csv")]
+    kin = out/"kinematics.csv"
+    before = kin.stat().st_mtime_ns
+    main(["run", "trial", "--mark-turn", "19", "shallow"])
+    assert kin.stat().st_mtime_ns != before
+    before = kin.stat().st_mtime_ns
+    monkeypatch.setattr(pointpicker, "pick_turn", lambda *args: None)
+    main(["run", "trial", "--review-turn", "19"])
+    assert kin.stat().st_mtime_ns == before
+    monkeypatch.setattr(pointpicker, "pick_turn", lambda *args: ("mark", 20, "shallow"))
+    main(["run", "trial", "--review-turn", "19"])
+    assert read_json(recipe)["turns"] == [dict(frame=20, kind="shallow", side="left",
+                                                source="manual", replaces_frame=19)]
+    assert pd.read_csv(kin).turn_source.iloc[19] == "manual"
+    main(["run", "trial", "--remove-turn", "20"])
+    assert "turns" not in read_json(recipe)
+    assert [(out/n).stat().st_mtime_ns for n in ("poses.csv", "boxes.csv")] == stamps
+
+
+def test_offline_evaluation_and_cadence_receipts(project):
+    out, _ = project
+    data = landmarks()
+    data.to_csv("input.csv", index=False)
+    main(["run", "trial", "--poses", "input.csv"])
+    Path("data/labels").mkdir()
+    data.to_csv("data/labels/trial.csv", index=False)
+    main(["validate-pose", "trial", "--windows", "0", "0.08"])
+    validation = read_json(next(Path("out/validation").glob("*.json")))
+    result = validation["clips"]["trial"]["baseline"]
+    assert result["derived"]["speed_m_s"]["mae"] == 0
+    assert result["derived_loss"] == 0
+    from test_search_and_cadence import POLICY
+    counts = dict(policy=POLICY, conditions="square", windows=[
+        dict(clip="trial", first_frame=10, last_frame=39, cycles=2,
+             video_sha256=fingerprint("data/normalized/trial.mp4"))])
+    write_json("counts.json", counts)
+    main(["validate-cadence", "counts.json"])
+    report = read_json(next(Path("out/validation").glob("cadence*.json")))
+    assert report["approved_sources"] == []
+    counts["windows"][0]["video_sha256"] = "other"
+    write_json("counts.json", counts)
+    with pytest.raises(ValueError, match="Verify"):
+        main(["validate-cadence", "counts.json"])
+
+
+def test_turn_picker_transport_and_skip():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    source = SimpleNamespace(width=200, height=100, get=lambda n: np.zeros((50, 100, 3), np.uint8))
+    p = pointpicker._TurnPicker(source, 50., 100, 40, .2, "right", None)
+    try:
+        for key in ("up", "left", "s"):
+            p._on_key(SimpleNamespace(key=key))
+        assert p._result() == ("mark", 49, "shallow")
+        p._on_key(SimpleNamespace(key="backspace"))
+        assert p._result() == ("remove", 40, None)
+        p._on_key(SimpleNamespace(key="escape"))
+        assert p._result() is None
+    finally:
+        plt.close(p.fig)
+
+
+def test_review_rts_is_opt_in_and_never_replaces_measured_data(project):
+    out, _ = project
+    table = landmarks()
+    table.loc[17, "left_hip_visibility"] = 0.
+    table.to_csv("input.csv", index=False)
+    cmd = ["run", "trial", "--render", "pose-follow", "pose"]
+    main(cmd + ["--poses", "input.csv"])
+    direct = pd.read_csv(out/"joint-trajectories.csv")
+    assert not direct.rts.any() and not (out/"joint-trajectories-rts.csv").exists()
+    keep = ["poses.csv", "summary.json", "kinematics.csv", "kick_phases.csv", "kicks.csv",
+            "pose-follow.mp4", "annotated.mp4", "joint-trajectories.csv"]
+    baseline = {name: fingerprint(out/name) for name in keep}
+    main(cmd + ["--trajectory-rts"])
+    rts = pd.read_csv(out/"joint-trajectories-rts.csv")
+    assert rts.rts.all() and "hip_x_m" in rts and "ankle_depth_m" in rts
+    assert rts.hip_source.eq("smoothed").any()
+    assert rts.hip_observed.equals(direct.hip_observed)
+    assert not rts.hip_observed[17]
+    assert (out/"pose-follow-rts.mp4").exists() and (out/"annotated-rts.mp4").exists()
+    assert baseline == {name: fingerprint(out/name) for name in keep}
+    stamp = (out/"pose-follow-rts.mp4").stat().st_mtime_ns
+    main(cmd + ["--trajectory-rts"])
+    assert (out/"pose-follow-rts.mp4").stat().st_mtime_ns == stamp

@@ -481,3 +481,47 @@ def label_keypoints(
     zoomed to that part of the image. Requires a display.
     """
     return _KeypointLabeler(image_bgr, names, title=title, existing=existing, view=view).run()
+
+
+class _TurnPicker(_SwimPicker):
+    """Use the swim picker's transport without accepting any image coordinates."""
+
+    def __init__(self, source, rate, count, first, step, side, existing):
+        self.side, self.original = side, first
+        self.choice = ("mark", first, existing) if existing else None
+        super().__init__(source, rate, count, first, step, False, False)
+
+    def _on_key(self, event):
+        if self.editing is not None:
+            return super()._on_key(event)
+        if event.key in ("d", "s"):
+            self.choice = ("mark", self.frame, "deep" if event.key == "d" else "shallow")
+        elif event.key in ("backspace", "delete"):
+            self.choice = ("remove", self.original, None)
+        elif event.key == "escape":
+            self._finish(cancelled=True)
+        else:
+            return super()._on_key(event)
+        self._redraw()
+
+    def _update_title(self):
+        jump = f"jump {self.editing}_" if self.editing is not None else f"±{self.step:g} s"
+        self.ax.set_title(
+            f"{self.side} ankle relative to hip   frame {self.frame}/{self.count}   "
+            f"←/→ step   ↑/↓ {jump}   j=change jump\n"
+            f"d=deep   s=shallow   backspace=remove mark at {self.original}   "
+            f"Enter=save   Esc=skip\n{self.choice or 'No mark selected'}", fontsize=9)
+
+    def _result(self):
+        return None if self._cancelled else self.choice
+
+
+def pick_turn(video, first, step, side, existing=None):
+    from .frames import fps, frame_count
+    from .review import FrameSource
+
+    source = FrameSource(video)
+    try:
+        return _TurnPicker(source, fps(video), frame_count(video), first, step, side, existing).run()
+    finally:
+        source.close()

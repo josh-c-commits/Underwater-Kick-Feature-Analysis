@@ -42,6 +42,9 @@ DEFAULT_VISIBILITY_THRESHOLD = 0.5
 
 # Increment a backend's revision when its default extraction recipe changes.
 POSE_BACKENDS = {"mediapipe": 1, "tracked": 1}
+# The two-pass workflow uses the tracked backend twice on a normalized recording.
+RUN_BACKENDS = {**POSE_BACKENDS, "stable": 1}
+DEFAULT_RUN_BACKEND = "stable"
 
 FIELDS = ("x", "y", "z", "visibility")
 

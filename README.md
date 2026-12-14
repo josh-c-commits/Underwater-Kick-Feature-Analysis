@@ -1,24 +1,47 @@
 # Underwater Kick Feature Analysis
 
-Measures underwater swims in metres. Classical video tracking follows the swimmer;
-when MediaPipe landmarks are available, hip motion measures forward speed and
-ankle motion relative to the hip identifies individual upkicks and downkicks.
+Measure forward hip speed, depth and dolphin kicks from side-view underwater
+video. The pipeline follows one swimmer, converts image coordinates to metres
+using pool markings, and detects upkicks and downkicks from ankle motion
+relative to the hip. The aim is to study how cadence, amplitude and the timing
+of the body wave relate to forward speed.
 
-The end goal is to find which features of an underwater kick, such as rate,
-amplitude and body-wave phase lag, make a swimmer fast. Most of the work so far is
-the measurement underneath that question: following a small swimmer through moving
-caustics, lane ropes and other people, holding the camera still in software, and
-turning pixels into metres through a wide lens and a flat port.
+[Quickstart](#quickstart) · [Pose options](#extract-and-inspect-poses) ·
+[Outputs](#output-files) · [Measurement definitions](docs/measurement-validation.md) ·
+[Filming guide](docs/filming.md)
 
-## Status
+## What works on the development swims
 
-| Part | Status |
-|---|---|
-| Camera stabilization | Validated: ~0.4 px median error against injected, known camera drift; steady footage passes through unchanged |
-| Swimmer tracking | Measured against hand labels on two clips: right swimmer on 72–84% of labelled frames from one click, mean speed 2–5% low (the box centre isn't the hip) |
-| Individual kick phases and cycle distance | Implemented from observed pose landmarks; tested on simulated motion, not yet validated against manually timed swims |
-| Distance and depth calibration | Lens model measured on two clips (same focal length within 0.5%); floor-line ruler and depth below the surface built, tested on exact synthetic geometry and on real floor lines; first calibration of a clip needs your clicks |
-| Pose landmarks | MediaPipe Tasks and experimental tracker-guided CPU extraction from the same model. Check hip and foot placement in the close-up video. |
+The default for `run` with a model is **stable**, a two-pass CPU extraction
+using the landmark network from MediaPipe Pose Landmarker Full. A usable frame
+has a visible hip and ankle on the selected side and a clean swimmer track.
+These counts exclude estimates and use the same guarded interval for each method.
+
+| Swim | Scored frames | Single-pass tracked | Stable | Study loss, tracked → stable |
+|---|---|---:|---:|---:|
+| Front 01, left side | 32–459 | 344/428 (80.4%) | **360/428 (84.1%)** | 1.033 → 0.941 |
+| Back 01, right side | 48–523 | 261/476 (54.8%) | **277/476 (58.2%)** | 1.333 → 1.253 |
+
+Lower [study loss](docs/pose-experiment.md) means a better combined score for
+position, interval speed and missing observations under the trial weights.
+Both swims influenced development. Sparse labels support comparisons of average
+speed between clicks. Instantaneous speed and kick timing still need denser labels.
+**Back 01 falls short of the experimental two-thirds coverage target.** Only
+281 of 476 frames passed the tracking checks, even before pose filtering.
+
+- The [window study](docs/window-study.md) compares stabilization, body-length
+  filtering and color correction. The default keeps the forward length filter.
+  A backward RTS pass produced mixed results across the two swims.
+- In the [mode comparison](docs/mode-study.md), MediaPipe VIDEO recovered
+  324 usable frames on Front 01 and 85 on Back 01. Direct LiteRT inference
+  covered every one of those frames on the same crops.
+- [Automatic seeds](docs/auto-seeds.md) raised coverage from 359 to 444 of 547
+  frames on an unlabeled third swim. Three manual seeds reached 467. Identity
+  still needs review, so automatic seeds remain a separate experiment.
+- The [optimizer and reconstruction trials](docs/pose-experiment.md) keep
+  linear, Lomb–Scargle and hybrid estimates separate from measured positions.
+  The [cadence-only fallback](docs/measurement-validation.md#cadence-only-fallback)
+  requires matching validation evidence and cannot create kick events.
 
 ## How it works
 
@@ -41,28 +64,43 @@ turning pixels into metres through a wide lens and a flat port.
    through all the clicks gives distance from the wall, and a few clicks on the lane
    rope, which floats on the surface, give depth below it. Both the ruler and surface
    are required for the measurement workflow. Mark interpolation alone cannot give depth.
-5. **Analyze.** Save calibrated tracking positions and a swim summary. With pose,
+5. **Estimate pose.** Rotate a pilot crop head-up. Use motion and anatomy
+   checks to limit how far a jumping landmark can move the next crop. Smooth
+   center and size independently, use a separate Kalman filter for projected
+   body length, and reserve space for visible fingertips and toes. Apply mild
+   color correction to the source frame for the second pass, then map the
+   landmarks back to the original image. The source video stays unchanged.
+6. **Analyze.** Save calibrated tracking positions and a swim summary. With pose,
    save hip speed and depth per frame, one row per observed upkick or downkick,
    and one row per complete down–up cycle. Without pose, individual kicks are pending.
-6. **Check.** `review` steps through a tracked clip frame by frame, with a timeline
+7. **Check.** `review` steps through a tracked clip frame by frame, with a timeline
    of problem frames (lost, merged with another swimmer, or where forward and backward
    tracking disagree). Clicking the swimmer adds a keyframe and re-tracks the clip
    instantly. Overlays draw the tracked box and calibrated distance lines back onto
    the video.
 
-The reasoning behind each choice is in [docs/design.md](docs/design.md).
+[Design notes](docs/design.md) describe tracking and calibration. Each
+`experiment-pose` run saves videos of selected crops with landmarks and
+available hand labels under each clip's `reviews/` directory. Ordinary
+measurement runs render video on request.
 
 ## Quickstart
 
-Install [uv](https://docs.astral.sh/uv/), ffmpeg and ffprobe. Run these commands
-from the project root. The project pins Python 3.11 so `uv` installs the CPU
-runtime for tracker-guided poses. An older Python 3.9 environment will be
-recreated on the first sync.
+Install [uv](https://docs.astral.sh/uv/), [FFmpeg and ffprobe](https://ffmpeg.org/download.html).
+Run from the project root with the pinned Python 3.11 environment. The repository
+includes example annotations and calibrations. Supply your own footage and
+[Pose Landmarker Full model](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker#models).
+Put the model in `models/pose_landmarker_full.task` or use its existing path.
+Before the first run, set the pool distances in [workflow.json](workflow.json).
 
 ```bash
-uv sync
-uv run python -m analysis run josh_front_01.mp4 --defer-pose
+uv sync --locked
+uv run python -m analysis run path/to/swim.mp4 --model models/pose_landmarker_full.task --render pose-follow
 ```
+
+For tracking and calibration alone, use `--defer-pose` in place of the model
+and render flags. Later, add `--model` to resume. The examples below use
+`josh_front_01` and `josh_back_01` as local clip names. Substitute yours.
 
 Supply the clip name or the path to the raw video. On a new clip the setup session
 collects two levelling points, known pool marks, points on the surface rope and a
@@ -81,26 +119,59 @@ supply its measured focal length at the normalized width as `lens_focal_px`.
 Set `--start-frame` / `--end-frame` once to restrict the analysis to the underwater
 interval. The frame used for seeding never sets the analysis start.
 
-### Extract and inspect poses
+### Mark the underwater interval
 
-Place the MediaPipe Pose Landmarker Full model at `models/pose_landmarker_full.task`
-or pass the path to your existing file. This command works from the start of a
-new clip or resumes a previous run.
+Review normalized clips in order, without running calibration, tracking or pose estimation.
 
 ```bash
-uv run python -m analysis run josh_front_01.mp4 --model models/pose_landmarker_full.task --pose-backend tracked --render pose-follow
+uv run python -m analysis mark-swim josh_front_01 josh_back_01
 ```
 
-The experimental `tracked` option runs the landmark model directly on the
-tracked swimmer using LiteRT on the CPU. It avoids starting the MediaPipe
-Tasks graph, which can crash on some Macs. The default `mediapipe` option
-uses the original person detector and landmark model. Changing the method,
-model, video or tracking results triggers fresh extraction.
+On macOS you can also double-click `Mark-Swims.command` for these two clips.
+Click the timeline, type a frame number and press Enter, or step with ←/→.
+Use ↑/↓ for time jumps and **J** to change the jump in seconds. Scroll to zoom
+and drag to pan. **S** sets the first included frame and **E** the last.
+Press either key again to correct a mark. Frame numbers start at 1.
 
-To make this a one-command workflow, add `"model": "models/pose_landmarker_full.task"`
-and `"pose_backend": "tracked"` to the existing [workflow.json](workflow.json).
-The model path is relative to that file. You can also override the path with
-`KICK_POSE_MODEL` or `--model`. After setup, run
+**P** separately records the feet leaving the wall. Use **A** only if the
+recording starts clear of push-off. **U** clears the departure choice. You can
+save boundaries before confirming wall timing. Pose measurement still requires
+a departure choice and applies the configured guard after a marked push-off.
+
+**Enter** saves this clip to `data/events/<clip>.json` and opens the next clip.
+Escape or closing the window stops without saving the current clip. Previously
+saved clips remain intact. Timing annotations leave tracking seeds and landmark
+labels untouched. Run the command again to review or adjust existing marks.
+
+### Extract and inspect poses
+
+Choose the extraction method with `--pose-backend` on `run`.
+
+| Option | When to use it |
+|---|---|
+| `stable` (default) | Two head-up LiteRT passes on CPU, stabilized crop, 6% reach margin and mild warming. The extra pass costs more time on first use. |
+| `tracked` | Reproduce the single-pass CPU control with a 1.25× adaptive crop and original color. |
+| `mediapipe` | Run the original Tasks detector and landmark graph. Some macOS builds abort during graph initialization. |
+
+Both CPU recipes use 0.60 pose presence. Measurement uses 0.50 joint
+visibility. Standalone `extract` retains its original `mediapipe` and
+`tracked` modes. The two-pass recipe needs the normalized video and matching
+track that `run` prepares.
+
+```bash
+uv run python -m analysis run josh_front_01 --model models/pose_landmarker_full.task --render pose-follow
+```
+
+To save a model path, set `KICK_POSE_MODEL` or add
+`"model": "models/pose_landmarker_full.task"` to [workflow.json](workflow.json).
+The settings path is relative to the JSON file. An existing `pose_backend`
+setting still takes precedence over the default. Use `--pose-backend stable`
+to override it on a run with a model.
+
+Changing the model, track, video or extraction recipe invalidates incompatible
+pose results. The first run with the new default and a configured model will
+refresh older single-pass results. `--redo pose` forces both passes.
+After setup, run
 
 ```bash
 uv run python -m analysis run josh_front_01.mp4
@@ -111,6 +182,18 @@ the right side in pink, or `--render pose` for the full frame. Both videos are
 optional. With no model, `run` reuses verified landmarks when available.
 `--defer-pose` prevents new inference even with a configured model.
 
+Pose reviews keep the detected skeleton and draw **green diamonds marked EST**
+for estimated hip or ankle positions during short, supported gaps. These markers
+use linear interpolation in stabilized image coordinates. They never count as
+observations for speed, coverage or kick measurements.
+
+**Joint RTS smoothing is off by default.** Add `--trajectory-rts` to `run` for
+an independent offline hip and ankle trajectory export. With a pose render,
+the separate `-rts.mp4` review shows green crosses on smoothed observations
+and green diamonds at estimated samples. The original outputs stay available.
+For footage without labels or calibration, see the
+[image-coordinate preview](docs/window-study.md#preview-a-swim-without-labels).
+
 **Moving between computers.** Copy the same normalized MP4 and its JSON, the
 clip's keyframes, calibration, any `data/events` file, and the entire `out/<clip>`
 directory (including `.cache`) with the project. Videos and `out/` are ignored
@@ -119,15 +202,20 @@ then use `uv run python -m analysis run josh_front_01.mp4 --poses path/to/poses.
 For an older CSV without a receipt, only import it if it came from that exact video;
 the importer checks the frame sequence but cannot prove its origin.
 
-**Files in `out/<clip>/`:**
+## Output files
+
+Each run writes to `out/<clip>/`.
 
 | File | Reading it |
 |---|---|
+| `boxes.csv` and `run.json` | Tracking coordinates, quality flags and stage reuse records. |
+| `stable/windows.csv`, `stable/pilot/raw.npz`, `stable/mild/raw.npz` | Crop diagnostics and both unfiltered inference passes, including frame times, presence and model tensors. Each archive has a JSON receipt. |
 | `poses.csv` and `poses.json` | Full-frame landmarks and a record of the video, track, model, extraction method and CSV used for reuse checks. Missing poses have blank landmarks. |
 | `pose-follow.mp4` and `annotated.mp4` | Optional close-up and full-frame pose reviews. A blank skeleton means no joints passed the visibility check for that view. |
-| `kinematics.csv` | Calibrated track per frame. With pose, `hip_x_m`, `hip_depth_m`, `hip_speed_m_s` and ankle depth relative to the hip. Missing observations stay blank. |
-| `kick_phases.csv` | One row per upkick or downkick, including frame/time boundaries, duration, forward hip displacement, mean forward hip speed, ankle excursion and vertical ankle speed relative to the hip. Deltas compare consecutive observed phases of the **same kind**. |
-| `kicks.csv` | One row per uninterrupted down–up pair: phase IDs, duration, cadence, hip displacement, mean forward speed and changes from the preceding adjacent cycle. |
+| `joint-trajectories.csv` and optional `joint-trajectories-rts.csv` | Per-frame review coordinates, side, observed flags and separate hip and ankle sources. Calibrated runs include pool coordinates as well as full-frame pixels. |
+| `kinematics.csv` | One row per frame, including elapsed time. With pose, use `hip_speed_m_s` for forward motion, `speed_quality` and its support frames for reliability, and phase/cycle IDs to join events. |
+| `kick_phases.csv` | One row per upkick or downkick, including frame/time boundaries, duration, forward hip displacement, mean forward hip speed, ankle excursion and vertical ankle speed relative to the hip. `delta_v_m_s` measures change within the phase. `delta_mean_hip_speed_m_s` compares adjacent phases of the **same kind**. |
+| `kicks.csv` | Each adjacent down–up pair has three turns, duration, cadence, peak-to-peak size, entry/exit speed, `delta_v_m_s`, experimental hip-to-ankle lag when supported and adjacent-cycle comparisons. |
 | `summary.json` | Pose status and coverage, measured phase/cycle counts, hip speed, and separate silhouette baseline and tracking quality. `pose_status: deferred` with empty event tables means kicks have **not been measured**. |
 
 By default the first **0.15 s after feet leave the wall** cannot contribute to
@@ -135,6 +223,22 @@ a phase. Set the clip's working threshold once with `--guard-seconds`. The detec
 two turns *after* the cutoff and does not bridge occlusions, tracker conflicts,
 or merged swimmers. Phase timing is experimental; check it on representative
 footage before interpreting differences between swimmers.
+
+The swim uses one anatomical side. Set `--side left` or `--side right` to choose it
+explicitly. To reuse standing height, add a profile such as
+`"swimmers": {"example": {"height_m": 1.8}}` to the settings and pass
+`--swimmer example` once per clip. Without height, kick size stays available in metres.
+
+**Optional timing review.** Use a frame from `pose_measurements.review_gaps`
+in `summary.json` or start at an existing reversal to edit it.
+
+```bash
+uv run python -m analysis run josh_front_01.mp4 --review-turn 361
+```
+
+Step with the arrows, press **d** for deep or **s** for shallow and confirm with
+Enter. Escape skips the edit. Backspace then Enter removes a manual mark.
+Unresolved gaps never require review. This example frame is only a starting point.
 
 **Reruns and checks.** `--redo analyze` refreshes measurements.
 A seed edit reuses motion candidates; a changed ruler refreshes metrics without
@@ -178,9 +282,9 @@ See [filming guidance](docs/filming.md) for setting up the camera and pool marks
 uv run pytest
 ```
 
-Tests cover normalization, tracking, stabilization, the lens model and
-calibration, kinematics, ground-truth scoring, video export, pose-extraction
-cropping and the command-line interface.
+Tests cover camera geometry, tracking, crop stability, pose and cache handling,
+kinematics, coverage, reconstruction, video export and the CLI. The model and
+private videos are only needed to repeat the real-swim comparisons.
 
 | Module | Role |
 |---|---|
@@ -197,8 +301,15 @@ cropping and the command-line interface.
 | `analysis/pointpicker.py` | Zoomable click windows for seeding, calibration and labelling |
 | `analysis/pose_extraction.py` | MediaPipe landmarks on square, smoothed, optionally upright crops |
 | `analysis/tracked_pose.py` | CPU inference on a tracked crop using the landmark network inside a Pose Landmarker model |
+| `analysis/stable_pose.py`, `stable_crop.py`, `crop_guidance.py`, `reach_filter.py` | Shared two-pass inference, crop placement and projected length |
+| `analysis/joint_trajectories.py` and `rts.py` | Review-only estimates and optional backward smoothing |
+| `analysis/pose_experiment.py` and `reconstruction.py` | Nested search and held-out reconstruction comparisons |
 | `analysis/annotate.py` | Full-frame and close-up landmark overlays |
 | `analysis/frames.py` | Video reading and background compositing |
 | `analysis/cli.py` | Command-line interface |
 | `analysis/workflow.py` and `analysis/cache.py` | Clip setup, resuming computed stages, and portable input/output fingerprints |
 | `analysis/kicks.py` | Calibrated hip motion, observed up/down phases and complete cycles |
+| `analysis/observations.py` | Shared coverage masks and speed support |
+| `analysis/validation.py` | Label errors, gap experiments and whole-clip association checks |
+| `analysis/pose_tuning.py` and `analysis/search.py` | Experimental tracked crops, EI–MCMC and maximin search |
+| `analysis/cadence.py` | Window-level spectral evidence and manual count validation |

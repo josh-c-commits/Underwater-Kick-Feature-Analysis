@@ -16,7 +16,7 @@ import math
 import os
 from typing import List, Optional, Tuple
 
-from .landmarks import DEFAULT_VISIBILITY_THRESHOLD, LANDMARK_NAMES, POSE_BACKENDS
+from .landmarks import DEFAULT_VISIBILITY_THRESHOLD, LANDMARK_NAMES, POSE_BACKENDS, RUN_BACKENDS
 
 
 def _ensure_parent(path: str) -> str:
@@ -94,7 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
     pose.add_argument("--model", help="MediaPipe Pose Landmarker .task file")
     backend_help = ("mediapipe runs the full detector, tracked runs the landmark model "
                     "directly on the swimmer track using the CPU")
-    p_run.add_argument("--pose-backend", choices=POSE_BACKENDS, help=backend_help)
+    p_run.add_argument("--pose-backend", choices=RUN_BACKENDS,
+                       help="stable (default) runs two head-up CPU passes with a stabilized crop "
+                            "and mild color correction. " + backend_help)
     pose.add_argument("--poses", help="import full-frame landmarks from this exact normalized clip")
     pose.add_argument("--defer-pose", action="store_true", help="finish metric tracking without running MediaPipe")
     wall = p_run.add_mutually_exclusive_group()
@@ -105,11 +107,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--start-frame", type=int, help="optional first measurement frame, independent of the seed")
     p_run.add_argument("--end-frame", type=int, help="optional last underwater measurement frame")
     p_run.add_argument("--step-seconds", type=float, default=1.0, help="initial time jump in the picker")
+    p_run.add_argument("--swimmer", help="reusable profile in the settings swimmers map")
+    p_run.add_argument("--side", choices=["left", "right"], help="fix anatomical side for this swim")
+    p_run.add_argument("--trajectory-rts", action="store_true",
+                       help="export experimental hip and ankle RTS estimates for review only (default off)")
+    p_run.add_argument("--review-turn", type=int, metavar="FRAME",
+                       help="step through a dropout or correct a turn, Esc skips")
+    p_run.add_argument("--mark-turn", nargs=2, action="append", metavar=("FRAME", "KIND"),
+                       help="add or update a deep/shallow timing mark, repeatable")
+    p_run.add_argument("--remove-turn", action="append", type=int, metavar="FRAME",
+                       help="remove a manual mark and restore automatic evidence")
     p_run.add_argument("--render", nargs="+", default=[],
                        choices=["calibration", "overlay", "spotlight", "follow", "pose", "pose-follow"],
                        help="write only these optional pictures or videos")
     p_run.add_argument("--accept-verified-clicks", action="store_true",
                        help="confirm you have checked saved inputs after a change of video/reference")
+
+    p_mark = sub.add_parser("mark-swim", help="mark first and last underwater frames on normalized clips")
+    p_mark.add_argument("clips", nargs="+", help="clip names, in review order")
+    p_mark.add_argument("--step-seconds", type=float, default=1.0, help="initial time jump in the picker")
+    p_mark.add_argument("--settings", default="workflow.json", help="settings for the push-off guard")
 
     p_normalize = sub.add_parser(
         "normalize-video",
@@ -278,6 +295,8 @@ def build_parser() -> argparse.ArgumentParser:
                               "exists, labelling resumes: frames already done are skipped")
     p_label.add_argument("--frames", type=int, nargs="+", default=None,
                          help="explicit 1-indexed frames to label")
+    p_label.add_argument("--sequence", nargs=2, type=int, metavar=("FIRST", "LAST"),
+                         help="label every frame in a short inclusive validation interval")
     p_label.add_argument("--sample", type=int, default=None,
                          help="instead, label this many frames spread across the clip (default 40)")
     p_label.add_argument("--side", choices=["left", "right"], default=None,
@@ -377,6 +396,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_bodylen.add_argument("--chain", nargs="+", default=None,
                             help="landmark chain to measure along")
 
+    p_cadence = sub.add_parser("validate-cadence", help="check spectral evidence against counted windows")
+    p_cadence.add_argument("counts", help="JSON with manual counts, recording conditions and proposed checks")
+
+    p_validate = sub.add_parser("validate-pose", help="evaluate saved poses, separately from run")
+    p_validate.add_argument("clips", nargs="+")
+    p_validate.add_argument("--settings", default="workflow.json")
+    p_validate.add_argument("--poses", help="receipted CSV for a single clip")
+    p_validate.add_argument("--whole-clip", action="store_true",
+                            help="coverage and pixel diagnostics only, without wall or metric inputs")
+    p_validate.add_argument("--windows", type=float, nargs="+", default=[0.08])
+    p_validate.add_argument("--visibility", type=float, nargs="+", default=[DEFAULT_VISIBILITY_THRESHOLD])
+    p_validate.add_argument("--mask", type=int, nargs="+", metavar="LENGTH", help="missing block sizes in frames")
+    p_validate.add_argument("--bridge-seconds", type=float, default=0.05)
+    p_validate.add_argument("--bridge-visibility", type=float, default=DEFAULT_VISIBILITY_THRESHOLD)
+    p_validate.add_argument("--slope-ratio", type=float, default=2.0)
+
+    experiment = sub.add_parser("experiment-pose", help="offline nested crop and reconstruction study")
+    experiment.add_argument("clips", nargs="+", help="labelled, calibrated training clips")
+    experiment.add_argument("--holdout", action="append", default=[], help="repeat for unseen clips")
+    experiment.add_argument("--model", help="tracked .task file")
+    experiment.add_argument("--settings", default="workflow.json")
+    experiment.add_argument("--events-dir", default="data/events")
+    experiment.add_argument("--labels-dir", default="data/labels")
+    experiment.add_argument("--trials", type=int, default=14, help="spatial budget per arm, including initial crops")
+    experiment.add_argument("--seed", type=int, default=0)
+    experiment.add_argument("--guided-crop", choices=["reach", "motion", "anatomy", "all"],
+                            help="experimental reach guidance, optionally with motion, anatomy or both")
+    experiment.add_argument("--presence", type=float, nargs="+", default=[.3,.45,.6,.75,.9])
+    experiment.add_argument("--visibility", type=float, nargs="+", default=[.3,.5,.7,.9])
+    experiment.add_argument("--gap-weight", type=float, default=1., help="experimental lambda")
+    experiment.add_argument("--tau", type=float, default=.5, help="gap time scale in seconds")
+    experiment.add_argument("--missing-cost", type=float, default=2., help="multiple of supported baseline RMSE")
+    experiment.add_argument("--mask", type=int, nargs="+", default=[], metavar="FRAMES",
+                            help="also mask blocks around hand labels on the training baseline")
+    experiment.add_argument("--bridge-seconds", type=float, default=.25, help="maximum internal bracket span")
+
+    p_tune = sub.add_parser("tune-pose", help="tune tracked crops on labelled clips, separately from run")
+    p_tune.add_argument("clips", nargs="+", help="one or more labelled clip names for optimization")
+    p_tune.add_argument("--holdout", help="different labelled clip to check after selecting the best crop")
+    p_tune.add_argument("--model", help="Pose Landmarker .task file, as for run")
+    p_tune.add_argument("--settings", default="workflow.json", help="same model settings as run")
+    p_tune.add_argument("--seed", type=int, default=0, help="MCMC seed")
+    p_tune.add_argument("--trials", type=int, default=24, help="trials per method including shared baseline (default 24)")
+
     p_extract = sub.add_parser("extract", help="video -> csv (run pose detection)")
     p_extract.add_argument("input_video")
     p_extract.add_argument("csv_path")
@@ -393,6 +456,8 @@ def build_parser() -> argparse.ArgumentParser:
                                  "across)")
     p_extract.add_argument("--crop-scale", type=float,
                             help="crop side in body lengths (mediapipe 2, tracked 1.25)")
+    p_extract.add_argument("--crop-shift", type=float, default=0.0,
+                           help="tracked crop shift as a fraction of its width, positive towards the head")
     p_extract.add_argument("--rotate-crop", choices=["none", "cw", "ccw", "auto"],
                             help="auto turns the swimmer head up (default for tracked). "
                                  "The mediapipe backend defaults to none.")
@@ -726,6 +791,11 @@ def _run_label(args) -> None:
                               sample_frames, write_labels)
     from .review import FrameSource
 
+    if args.sequence:
+        a, b = args.sequence
+        if args.frames or not 1 <= a <= b <= frame_count(args.input_video):
+            raise SystemExit("Choose one sequence inside this video.")
+        args.frames = list(range(a, b+1))
     if args.frames is not None and args.sample is not None:
         raise SystemExit("Give --frames or --sample, not both.")
     if args.landmarks:
@@ -920,6 +990,35 @@ def main(argv=None) -> None:
         from .workflow import run
         run(args)
 
+    elif args.command == "mark-swim":
+        from .swim_interval import mark_swims
+        mark_swims(args.clips, args.step_seconds, args.settings)
+
+    elif args.command == "validate-cadence":
+        from .cadence import validate_cadence
+        validate_cadence(args.counts)
+
+    elif args.command == "validate-pose":
+        from .validation import validate
+        if args.poses and len(args.clips) != 1:
+            parser.error("--poses needs exactly one clip.")
+        if args.mask and (args.whole_clip or min(args.mask) < 1 or not 0 <= args.bridge_visibility <= 1
+                          or args.bridge_seconds <= 0 or args.slope_ratio < 1):
+            parser.error("Mask positive block sizes on a calibrated interval with valid bridge options.")
+        validate(args)
+
+    elif args.command == "experiment-pose":
+        from .pose_experiment import experiment
+        experiment(args)
+
+    elif args.command == "tune-pose":
+        from .pose_tuning import tune
+        from .workflow import model_settings
+        settings, model = model_settings(args)
+        if not model:
+            parser.error("tune-pose needs --model, KICK_POSE_MODEL or a model path in the settings")
+        tune(args.clips, args.holdout, model, args.trials, settings, settings.get("tuning_weights"), args.seed)
+
     elif args.command == "normalize-video":
         from .normalize import info_path, normalize_video, roll_from_points
 
@@ -1031,16 +1130,17 @@ def main(argv=None) -> None:
                 normalize=not args.no_normalize, use_cpu=args.use_cpu, boxes_csv=args.boxes,
                 crop_size=tuple(args.crop_size) if args.crop_size else None,
                 include_world=not args.no_world, crop_scale=args.crop_scale,
-                turn=args.rotate_crop, backend=args.pose_backend,
+                turn=args.rotate_crop, backend=args.pose_backend, crop_shift=args.crop_shift,
             )
         receipt = dict(version=1, video_sha256=fingerprint(args.input_video),
                        boxes_sha256=fingerprint(args.boxes) if args.boxes else None,
                        model_sha256=fingerprint(args.model), csv_sha256=fingerprint(args.csv_path),
                        source=args.pose_backend, backend=args.pose_backend,
                        backend_version=POSE_BACKENDS[args.pose_backend])
-        if args.crop_size or args.crop_scale is not None or args.rotate_crop or args.no_world:
+        if args.crop_size or args.crop_scale is not None or args.crop_shift or args.rotate_crop or args.no_world:
             receipt["extraction_options"] = dict(crop_size=args.crop_size, crop_scale=args.crop_scale,
-                                                  rotate_crop=args.rotate_crop, world=not args.no_world)
+                                                  crop_shift=args.crop_shift, rotate_crop=args.rotate_crop,
+                                                  world=not args.no_world)
         write_json(Path(args.csv_path).with_suffix(".json"), receipt)
         print(f"Pose CSV saved to: {args.csv_path}")
 

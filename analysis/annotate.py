@@ -21,6 +21,37 @@ from .landmarks import (
 
 # BGR colours for the two sides in a close-up review.
 SIDE_COLOURS = {"left": (35, 209, 255), "right": (255, 116, 225)}
+ESTIMATE_COLOUR = (162, 255, 54)
+
+
+def draw_estimates(image, row, crop, *, include_observed=False):
+    """Project review-only coordinates into the exact displayed rectangle."""
+    if row is None:
+        return
+    x0, y0, w, h = crop
+    height, width = image.shape[:2]
+    scale = min(2., max(.70, width / 1050))
+    for part in ("hip", "ankle"):
+        source = row[part + "_source"]
+        if source not in ("linear", "rts_gap", "smoothed") and not (include_observed and source == "observed"):
+            continue
+        x, y = row[part + "_x_px"], row[part + "_y_px"]
+        if not (x0 <= x < x0+w and y0 <= y < y0+h):
+            continue
+        pt = round((x-x0)*width/w), round((y-y0)*height/h)
+        label = part.upper() + {"smoothed": " RTS", "observed": ""}.get(source, " EST")
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        length = cv2.getTextSize(label, font, .52*scale, 1)[0][0]
+        origin = (max(2, min(width-length-2, pt[0]+round(12*scale))),
+                  max(round(16*scale), min(height-4, pt[1]-round(13*scale))))
+        mark = cv2.MARKER_CROSS if source == "smoothed" else cv2.MARKER_DIAMOND
+        bright = SIDE_COLOURS[row["side"]] if source == "observed" else ESTIMATE_COLOUR
+        for colour, weight in (((28, 22, 13), 5), (bright, 2)):
+            if source == "observed":
+                cv2.circle(image, pt, round(7*scale), colour, weight, cv2.LINE_AA)
+            else:
+                cv2.drawMarker(image, pt, colour, mark, round(22*scale), weight, cv2.LINE_AA)
+            cv2.putText(image, label, origin, font, .52*scale, colour, weight, cv2.LINE_AA)
 
 
 def _row_to_points(row, style, width, height, threshold):
@@ -88,6 +119,8 @@ def annotate(
     csv_path: str,
     output_video: str,
     visibility_threshold: float = DEFAULT_VISIBILITY_THRESHOLD,
+    *,
+    trajectories=None,
 ) -> None:
     """
     Draw the landmark positions from csv_path onto input_video (an
@@ -96,6 +129,8 @@ def annotate(
     df = pd.read_csv(csv_path)
     style = detect_column_style(list(df.columns))
     df = df.set_index("frame")
+    if trajectories is not None:
+        trajectories = trajectories.set_index("frame")
 
     vid_capture = cv2.VideoCapture(input_video)
     if not vid_capture.isOpened():
@@ -128,7 +163,10 @@ def annotate(
                 row = df.loc[frame_count]
                 points = _row_to_points(row, style, width, height, visibility_threshold)
 
-            out.write(draw_landmarks(frame, points))
+            image = draw_landmarks(frame, points)
+            if trajectories is not None:
+                draw_estimates(image, trajectories.loc[frame_count], (0, 0, width, height))
+            out.write(image)
 
             success, frame = vid_capture.read()
             if not success:

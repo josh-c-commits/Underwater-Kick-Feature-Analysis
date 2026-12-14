@@ -24,6 +24,9 @@ from .landmarks import named_header, NUM_LANDMARKS, POSE_BACKENDS
 from .normalize import normalize_video, read_clip_info
 from .tracking import crop_to_frame_norm, fixed_box
 
+TRACKED_CROP_SCALE = 1.25
+DEFAULT_MIN_PRESENCE = 0.6
+
 
 def build_row(
     frame_number: int,
@@ -84,6 +87,8 @@ def crop_windows(
     crop_size: Optional[Tuple[int, int]] = None,
     scale: float = 2.0,
     adaptive: bool = False,
+    shift: float = 0.0,
+    vertical_shift: float = 0.0,
 ) -> Dict[int, Tuple[int, int, int, int]]:
     """
     The crop (x, y, w, h) to run pose detection on, for every frame that has
@@ -99,10 +104,22 @@ def crop_windows(
 
     Direct landmark inference uses an adaptive square around the smoothed
     body dimensions. An explicit crop size overrides either sizing method.
+    Shift is a fraction of crop width, positive in the direction of travel.
+    Vertical shift is a fraction of height, positive down before rotation.
     """
     from .export import camera_track, swimmer_path, typical_width
 
     path = swimmer_path(boxes, fps)
+    if not np.isfinite(shift) or abs(shift) >= 0.5:
+        raise ValueError("Crop shift must be between -0.5 and 0.5, exclusive.")
+    if not np.isfinite(vertical_shift) or abs(vertical_shift) >= 0.5:
+        raise ValueError("Vertical crop shift must be between -0.5 and 0.5, exclusive.")
+    direction = 0
+    if shift:
+        from .analysis import direction_of_travel
+        direction = direction_of_travel(boxes["centroid_x"].to_numpy(float))
+        if not direction:
+            raise ValueError("Cannot shift a crop without a direction of travel.")
     if not np.isfinite(scale) or scale <= 0 or (crop_size and min(crop_size) <= 0):
         raise ValueError("Crop dimensions and scale must be positive.")
     if adaptive and crop_size is not None:
@@ -137,6 +154,8 @@ def crop_windows(
             size = (side, side)
         else:
             size = crop_size
+        cx += direction * shift * size[0]
+        cy += vertical_shift * size[1]
         windows[int(row.frame)] = fixed_box(float(cx), float(cy), *size, frame_width, frame_height)
     return windows
 
@@ -260,7 +279,7 @@ def extract(
     model_path: str,
     num_poses: int = 1,
     min_pose_detection_confidence: float = 0.4,
-    min_pose_presence_confidence: float = 0.6,
+    min_pose_presence_confidence: float = DEFAULT_MIN_PRESENCE,
     min_tracking_confidence: float = 0.6,
     normalize: bool = True,
     use_cpu: bool = True,
@@ -270,6 +289,7 @@ def extract(
     crop_scale: Optional[float] = None,
     turn: Optional[str] = None,
     backend: str = "mediapipe",
+    crop_shift: float = 0.0,
 ) -> None:
     """
     Run pose detection on input_video and write results to csv_path.
@@ -297,10 +317,12 @@ def extract(
     if backend not in POSE_BACKENDS:
         raise ValueError(f"Unknown pose backend: {backend}")
     tracked = backend == "tracked"
+    if crop_shift and not tracked:
+        raise ValueError("--crop-shift requires --pose-backend tracked.")
     if tracked and boxes_csv is None:
         raise ValueError("--pose-backend tracked requires --boxes from the matching video.")
     if crop_scale is None:
-        crop_scale = 1.25 if tracked else 2.0
+        crop_scale = TRACKED_CROP_SCALE if tracked else 2.0
     if turn is None and tracked:
         turn = "auto"
     if turn == "none":
@@ -339,7 +361,7 @@ def extract(
             if not table["found"].any():
                 raise RuntimeError(f"{boxes_csv} has no tracked frames to crop around.")
             windows = crop_windows(table, fps, frame_width, frame_height, crop_size, crop_scale,
-                                   adaptive=tracked)
+                                   adaptive=tracked, shift=crop_shift)
             if not windows:
                 raise ValueError("No usable tracked crop. Check the track or supply --crop-size.")
             boxes = table.set_index("frame")

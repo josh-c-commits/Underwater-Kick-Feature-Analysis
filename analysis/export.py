@@ -161,7 +161,7 @@ def spotlight(frame: np.ndarray, centre, size, colour, brightness: float = 0.55,
 
 
 def follow_crop(frame: np.ndarray, centre, crop_size: Tuple[int, int], *,
-                output_size=None, pose=None, hud=True) -> np.ndarray:
+                output_size=None, pose=None, hud=True, trajectory=None) -> np.ndarray:
     """Slide the view inward at frame edges and project any pose into that exact view."""
     height, width = frame.shape[:2]
     box = fixed_box(*centre, *crop_size, width, height)
@@ -170,11 +170,13 @@ def follow_crop(frame: np.ndarray, centre, crop_size: Tuple[int, int], *,
     if output_size:
         view = cv2.resize(view, output_size, interpolation=(
             cv2.INTER_AREA if cw >= output_size[0] else cv2.INTER_CUBIC))
-    if pose is not None:
-        from .annotate import draw_pose_review
+    if pose is not None or trajectory is not None:
+        from .annotate import draw_estimates, draw_pose_review
         if not output_size:
             view = view.copy()
-        draw_pose_review(view, pose, (width, height), box, legend=hud)
+        if pose is not None:
+            draw_pose_review(view, pose, (width, height), box, legend=hud)
+        draw_estimates(view, trajectory, box)
     return view
 
 
@@ -248,6 +250,7 @@ def export_video(
     hud: bool = True,
     progress: bool = True,
     poses: Optional[pd.DataFrame] = None,
+    trajectories: Optional[pd.DataFrame] = None,
 ) -> str:
     """
     Write the spotlight or follow video of a tracked clip.
@@ -264,6 +267,10 @@ def export_video(
             raise ValueError("A pose overlay needs the follow view.")
         validate_pose_frames(poses, boxes)
         poses = poses.set_index("frame")
+    if trajectories is not None:
+        if mode != "follow" or not np.array_equal(trajectories.frame, boxes.frame):
+            raise ValueError("Trajectory overlays require a frame-aligned follow view.")
+        trajectories = trajectories.set_index("frame")
     rate = video_fps(video_path)
     frame_w, frame_h = frame_size(video_path)
     total = frame_count(video_path)
@@ -308,7 +315,8 @@ def export_video(
                     centre = (cam_x[-1], cam_y[-1])
                 pose = poses.loc[number] if poses is not None and number in poses.index else None
                 image = follow_crop(frame, centre, (crop_w, crop_h), output_size=(out_w, out_h),
-                                    pose=pose, hud=hud)
+                                    pose=pose, hud=hud,
+                                    trajectory=trajectories.loc[number] if trajectories is not None else None)
             if hud:
                 if poses is not None:
                     text = f"{(number-1)/rate:.2f} s   frame {number}   track {status}"

@@ -12,11 +12,13 @@ import pandas as pd
 
 from . import frames, normalize, tracking
 from .analysis import kinematics, summarize
+from .cadence import cadence_report
+from .observations import interval
 from .association import Keyframe, keyframes_path, load_keyframes, merge_keyframes, save_keyframes
 from .cache import Records, atomic_target, digest, fingerprint, read_json, write_json
 from .calibration import Calibration, calibration_path
 from .kicks import CYCLE_COLUMNS, PHASE_COLUMNS, measure_kicks, runs, validate_pose_frames
-from .landmarks import POSE_BACKENDS
+from .landmarks import DEFAULT_RUN_BACKEND, RUN_BACKENDS
 
 
 def clip_paths(name):
@@ -132,7 +134,74 @@ def metric_calibration(video, settings, existing, top):
     return cal
 
 
-def collect_swim_inputs(video, video_hash, args, want_pose):
+def edit_turns(video, args, saved, count):
+    from .pointpicker import pick_turn
+
+    side = args.side or saved.get("side")
+    turns = {m["frame"]: m for m in saved.get("turns", [])}
+    if (args.mark_turn or args.review_turn is not None) and side is None:
+        raise SystemExit("Choose --side left or right for timing marks before the first measurement.")
+
+    def check(frame):
+        if not 1 <= frame <= count:
+            raise SystemExit(f"Turn frame must be between 1 and {count}.")
+
+    def mark(frame, kind, old=None):
+        check(frame)
+        if kind not in ("deep", "shallow"):
+            raise SystemExit("Turn kind must be deep or shallow.")
+        if old is not None and frame != old and frame in turns:
+            raise SystemExit("A mark already exists at that frame.")
+        previous = turns.pop(old if old is not None else frame, {})
+        original = previous.get("replaces_frame", old)
+        item = dict(frame=frame, kind=kind, side=side, source="manual")
+        if original is not None and original != frame:
+            item["replaces_frame"] = original
+        turns[frame] = item
+
+    for frame in args.remove_turn or []:
+        check(frame)
+        turns.pop(frame, None)
+    if any(m["side"] != side for m in turns.values()):
+        raise SystemExit("Remove saved turns before changing anatomical side.")
+    for value, kind in args.mark_turn or []:
+        try:
+            frame = int(value)
+        except ValueError:
+            raise SystemExit("Turn frames must be integers.") from None
+        mark(frame, kind)
+    if args.review_turn is not None:
+        old = args.review_turn
+        check(old)
+        result = pick_turn(str(video), old, args.step_seconds, side, turns.get(old, {}).get("kind"))
+        if result:
+            action, frame, kind = result
+            if action == "remove":
+                turns.pop(old, None)
+            else:
+                mark(frame, kind, old)
+    if len({m.get("replaces_frame", m["frame"]) for m in turns.values()}) != len(turns):
+        raise SystemExit("A moved turn already replaces that frame. Edit or remove the moved mark first.")
+    return side, [turns[f] for f in sorted(turns)]
+
+
+def measurement_options(events, settings):
+    profile = events.get("swimmer")
+    swimmers = settings.get("swimmers", {})
+    if profile and profile not in swimmers:
+        raise SystemExit(f"Define swimmer {profile!r} in the settings swimmers map.")
+    height = swimmers[profile].get("height_m") if profile else None
+    if height is not None and not (isinstance(height, (int, float)) and np.isfinite(height) and height > 0):
+        raise SystemExit("Standing height_m must be a positive number in metres.")
+    if not np.isfinite(events.get("guard_s", 0.)) or events.get("guard_s", 0.) < 0:
+        raise SystemExit("Invalid per-clip push-off guard.")
+    return dict(side=events.get("side"), height_m=height,
+                guard_s=events.get("guard_s", settings.get("push_off_guard_s", 0.15)),
+                prominence_m=settings.get("min_excursion_m", 0.04),
+                start_frame=events["start_frame"], end_frame=events["end_frame"])
+
+
+def collect_swim_inputs(video, video_hash, args, want_pose, settings):
     from .pointpicker import pick_swim
 
     key_file = Path(keyframes_path(str(video)))
@@ -172,24 +241,40 @@ def collect_swim_inputs(video, video_hash, args, want_pose):
         if need_wall:
             departure = picked["departure"]
     events = dict(departure=departure, start_frame=start, end_frame=end, video_sha256=video_hash)
+    side, turns = edit_turns(video, args, saved, count)
+    if side:
+        events["side"] = side
+    if turns:
+        events["turns"] = turns
+    if args.swimmer or saved.get("swimmer"):
+        events["swimmer"] = args.swimmer or saved["swimmer"]
     override = args.guard_seconds if args.guard_seconds is not None else saved.get("guard_s")
     if override is not None:
         events["guard_s"] = override
-    if events != saved and (departure or start != 1 or end != count or saved or override is not None):
+    measurement_options(events, settings)
+    if events != saved and (departure or start != 1 or end != count or saved or override is not None
+                            or side or args.swimmer):
         write_json(event_file, events)
     return keys, events
 
 
-def pose_worker(video, boxes, model, target, backend="mediapipe"):
+def pose_worker(video, boxes, model, target, backend, *, redo=False):
     # Certain macOS builds abort inside native code, even with the CPU delegate.
     # Isolate that one call; a crash must not kill the run or publish a partial CSV.
+    if backend == "stable":
+        command = [sys.executable, "-m", "analysis.stable_pose", str(video), str(boxes),
+                   str(model), str(target)]
+        if redo:
+            command.append("--redo")
+        subprocess.run(command, check=True)
+        return
     subprocess.run([sys.executable, "-m", "analysis", "extract", str(video), str(target),
                     "--boxes", str(boxes), "--model", str(model), "--pose-backend", backend,
                     "--cpu", "--no-normalize"],
                    check=True, stdout=subprocess.DEVNULL)
 
 
-def pose_input(video, boxes_path, boxes, out, model, imported, redo, backend="mediapipe"):
+def pose_input(video, boxes_path, boxes, out, model, imported, redo, backend=DEFAULT_RUN_BACKEND):
     path, receipt = out / "poses.csv", out / "poses.json"
     base = {"version": 1, "video_sha256": fingerprint(video), "boxes_sha256": fingerprint(boxes_path)}
     previous = read_json(receipt) if receipt.exists() else {}
@@ -218,11 +303,15 @@ def pose_input(video, boxes_path, boxes, out, model, imported, redo, backend="me
     model_hash = fingerprint(model) if model else None
     previous_matches = (path.is_file() and all(previous.get(k) == v for k, v in base.items())
                         and previous.get("csv_sha256") == fingerprint(path))
+    options = None
+    if model and backend == "stable":
+        from .stable_pose import options as stable_options
+        options = stable_options()
     # Version 1 receipts without a backend predate direct landmark inference.
     same_recipe = (previous.get("backend", "mediapipe") == backend
-                   and previous.get("backend_version", 1) == POSE_BACKENDS[backend]
+                   and previous.get("backend_version", 1) == RUN_BACKENDS[backend]
                    and previous.get("model_sha256") == model_hash
-                   and not previous.get("extraction_options"))
+                   and previous.get("extraction_options") == options)
     if not redo and previous_matches and (model is None or same_recipe):
         print(f"Reusing pose landmarks from {path}.")
         return pd.read_csv(path), "available"
@@ -231,7 +320,7 @@ def pose_input(video, boxes_path, boxes, out, model, imported, redo, backend="me
     try:
         with atomic_target(path) as tmp:
             print(f"Extracting pose landmarks with {backend}...", flush=True)
-            pose_worker(video, boxes_path, model, tmp, backend)
+            pose_worker(video, boxes_path, model, tmp, backend, redo=redo)
             table = pd.read_csv(tmp)
             validate_pose_frames(table, boxes)
     except subprocess.CalledProcessError:
@@ -241,8 +330,11 @@ def pose_input(video, boxes_path, boxes, out, model, imported, redo, backend="me
             raise SystemExit(f"Extraction with {backend} failed. The previous pose and measurements "
                              "are still available with their original settings.") from None
         return None, "extraction_failed"
-    write_json(receipt, dict(base, csv_sha256=fingerprint(path), model_sha256=model_hash,
-                             source=backend, backend=backend, backend_version=POSE_BACKENDS[backend]))
+    record = dict(base, csv_sha256=fingerprint(path), model_sha256=model_hash,
+                  source=backend, backend=backend, backend_version=RUN_BACKENDS[backend])
+    if options:
+        record["extraction_options"] = options
+    write_json(receipt, record)
     return table, "available"
 
 
@@ -256,26 +348,33 @@ def tracking_quality(boxes, kin):
                 longest_lost_or_merged_frames=int(max((b-a for a, b in gaps), default=0)))
 
 
-def write_measurements(out, boxes, poses, status, cal, fps, events, guard, excursion):
+def write_measurements(out, boxes, poses, status, cal, fps, events, options, evidence):
     kin = kinematics(boxes, fps, cal)
     if not np.isfinite(kin["depth_m"]).any() or not np.isfinite(kin["world_x_m"]).any():
         raise SystemExit("No usable calibrated swimmer positions. Check the seed and track before measuring.")
+    kin["elapsed_s"] = (kin.frame - 1) / fps
     start, end = events["start_frame"], events["end_frame"]
     baseline = summarize(kin[kin.frame.between(start, end)], fps, include_rhythm=False)
     summary = dict(clip=out.name, fps=fps, units={"distance": "m", "depth": "m", "speed": "m/s"},
-                   pose_status=status, departure=events["departure"], analysis_frames=[start, end],
+                   swimmer=events.get("swimmer"), pose_status=status, departure=events["departure"], analysis_frames=[start, end],
                    tracking_quality=tracking_quality(boxes, kin), silhouette_baseline=baseline,
                    pose_measurements=None)
+    samples = None
     phases, cycles = pd.DataFrame(columns=PHASE_COLUMNS), pd.DataFrame(columns=CYCLE_COLUMNS)
     if poses is not None:
         samples, phases, cycles, report = measure_kicks(
-            poses, boxes, cal, fps, events["departure"], guard_s=guard, prominence_m=excursion,
-            start_frame=start, end_frame=end)
+            poses, boxes, cal, fps, events["departure"], marks=events.get("turns", ()), **options)
+        kin = kin.drop(columns="elapsed_s")
+        summary["pose_receipt"] = read_json(out / "poses.json")
         kin = kin.merge(samples, on="frame", validate="one_to_one")
         summary["pose_measurements"] = report
         if not status.startswith("extraction_failed"):
             summary["pose_status"] = ("measured" if len(phases) else "no_complete_observed_phases"
-                                      if report["hip_and_ankle_frames"] else "no_usable_pose")
+                                      if report["hip_frames"] else "no_usable_pose")
+    if events["departure"]:
+        eligible, _, _ = interval(len(boxes), fps, events["departure"], options["guard_s"], start, end)
+        kin["eligible"] = eligible
+        summary["cadence"] = cadence_report(boxes, samples, fps, eligible, evidence)
     for event_table in (phases, cycles):
         event_table.insert(0, "clip", out.name)
     for table, name in [(kin, "kinematics.csv"), (phases, "kick_phases.csv"), (cycles, "kicks.csv")]:
@@ -284,24 +383,54 @@ def write_measurements(out, boxes, poses, status, cal, fps, events, guard, excur
     summary["silhouette_baseline"] = {k: (None if isinstance(v, float) and not np.isfinite(v) else v)
                                       for k, v in baseline.items()}
     write_json(out / "summary.json", summary)
+    return summary
 
 
-def render_requested(names, video, boxes, cal, out, records, poses, top):
+def review_trajectories(video, boxes, poses, cal, out, records, summary, rts):
+    """Keep the experimental review separate from raw inference and metric measurements."""
+    from . import joint_trajectories
+    from .pose_cache import timestamps
+
+    suffix = "-rts" if rts else ""
+    path = out / f"joint-trajectories{suffix}.csv"
+    key = "joint-trajectories" + suffix
+    side = summary["pose_measurements"]["side"]
+    inputs = [fingerprint(video), fingerprint(out/"poses.csv"), fingerprint(out/"boxes.csv"),
+              fingerprint(out/"kinematics.csv"), cal.to_dict(), side, rts,
+              fingerprint(joint_trajectories.__file__)]
+    if not records.current(key, inputs, [path]):
+        eligible = pd.read_csv(out/"kinematics.csv", usecols=["eligible"]).eligible.to_numpy(bool)
+        table = joint_trajectories.trajectories(
+            poses, boxes, cal.frame_size, timestamps(str(video), len(boxes)), side=side,
+            eligible=eligible, calibration=cal, rts=rts)
+        with atomic_target(path) as tmp:
+            table.to_csv(tmp, index=False)
+        records.done(key, inputs, [path])
+    print(f"Review trajectories: {path}")
+    return pd.read_csv(path, float_precision="round_trip"), fingerprint(path)
+
+
+def render_requested(names, video, boxes, cal, out, records, poses, top, *,
+                     trajectories=None, trajectory_hash=None, rts=False):
     for name in dict.fromkeys(names):
         needs_pose = name in ("pose", "pose-follow")
         if needs_pose and poses is None:
             raise SystemExit(f"Pose is deferred: --render {name} needs a completed pose CSV. "
                              "Metric tracking and the summary are saved.")
         target = out / {"calibration": "calibration.png", "pose": "annotated.mp4"}.get(name, name+".mp4")
+        if needs_pose and rts:
+            target = target.with_name(target.stem + "-rts.mp4")
+        key = "render_" + target.stem
         render_version = 2 if name in ("spotlight", "follow") else 1
         inputs = [render_version, fingerprint(video)]
         if needs_pose:
-            inputs.append(fingerprint(out/"poses.csv"))
+            inputs.extend([fingerprint(out/"poses.csv"), trajectory_hash,
+                           fingerprint(Path(__file__).with_name("annotate.py"))])
         else:
             inputs.extend([cal.to_dict(), top])
         if name not in ("calibration", "pose"):
             inputs.append(fingerprint(out/"boxes.csv"))
-        if records.current("render_"+name, inputs, [target]):
+        if records.current(key, inputs, [target]):
             print(f"Reusing {target}")
             continue
         with atomic_target(target) as tmp:
@@ -316,31 +445,38 @@ def render_requested(names, video, boxes, cal, out, records, poses, top):
                 draw_overlay(str(video), str(tmp), boxes=boxes, calibration=cal)
             elif name == "pose":
                 from .annotate import annotate
-                annotate(str(video), str(out/"poses.csv"), str(tmp))
+                annotate(str(video), str(out/"poses.csv"), str(tmp), trajectories=trajectories)
             else:
                 from .export import export_video
                 if name == "pose-follow":
-                    export_video(str(video), boxes, str(tmp), mode="follow", zoom=2.0, poses=poses)
+                    export_video(str(video), boxes, str(tmp), mode="follow", zoom=2.0,
+                                 poses=poses, trajectories=trajectories)
                 else:
                     export_video(str(video), boxes, str(tmp), mode=name, calibration=cal)
-        records.done("render_"+name, inputs, [target])
+        records.done(key, inputs, [target])
         print(f"Saved {target}")
 
 
-def run(args):
+def model_settings(args):
+    """Resolve the same model for measurement and separate tuning runs."""
     settings_path = Path(args.settings)
     if not settings_path.exists() and args.settings != "workflow.json":
         raise SystemExit(f"Settings file missing: {settings_path}")
     settings = read_json(settings_path) if settings_path.exists() else {}
-    raw, video, out = clip_paths(args.clip)
     model = args.model or os.getenv("KICK_POSE_MODEL")
     if not model and settings.get("model"):
         model = settings_path.parent / settings["model"]
+    return settings, model
+
+
+def run(args):
+    settings, model = model_settings(args)
+    raw, video, out = clip_paths(args.clip)
     if args.poses or args.defer_pose:
         model = None
-    backend = args.pose_backend or settings.get("pose_backend", "mediapipe")
-    if backend not in POSE_BACKENDS:
-        raise SystemExit("Set pose_backend to mediapipe or tracked in the settings file.")
+    backend = args.pose_backend or settings.get("pose_backend", DEFAULT_RUN_BACKEND)
+    if backend not in RUN_BACKENDS:
+        raise SystemExit("Set pose_backend to stable, tracked or mediapipe in the settings file.")
     if args.pose_backend and not model:
         raise SystemExit("--pose-backend selects an inference method. Supply --model or configure "
                          "KICK_POSE_MODEL. To reuse a saved pose, omit --pose-backend.")
@@ -368,8 +504,9 @@ def run(args):
     # Validate/collect geometry and wall marks during intake. No UI after this point.
     cal = metric_calibration(video, settings, existing, top)
     keys, events = collect_swim_inputs(video, video_hash, args,
-                                       bool(model or args.poses or (out / "poses.json").exists()))
-    guard = events.get("guard_s", guard)
+                                       bool(model or args.poses or (out / "poses.json").exists()),
+                                       settings)
+    options = measurement_options(events, settings)
     boxes_path = out / "boxes.csv"
     detect_files = [Path(tracking.candidates_path(str(boxes_path))), out / ".cache/boxes_camera.npy",
                     out / ".cache/boxes_detection.json"]
@@ -391,10 +528,26 @@ def run(args):
     poses, status = pose_input(video, boxes_path, boxes, out, model, args.poses, "pose" in args.redo,
                                backend=backend)
     outputs = [out / n for n in ("kinematics.csv", "kick_phases.csv", "kicks.csv", "summary.json")]
-    inputs = [1, video_hash, fingerprint(boxes_path), fingerprint(cal_file), events, guard, excursion,
-              status, fingerprint(out / "poses.csv") if poses is not None else None]
+    rate = frames.fps(str(video), default=float("nan"))
+    if not np.isfinite(rate) or rate <= 0:
+        raise SystemExit("A measured video frame rate is required.")
+    evidence = None
+    condition = settings.get("cadence_conditions", {}).get(video.stem)
+    if condition and settings.get("cadence_evidence"):
+        path = Path(args.settings).parent / settings["cadence_evidence"]
+        candidate = read_json(path) if path.is_file() else {}
+        if candidate.get("conditions") == condition:
+            evidence = candidate
+        else:
+            print("No matching cadence validation. Spectral estimates will remain unavailable.")
+    inputs = [5, digest(evidence), video_hash, fingerprint(boxes_path), fingerprint(cal_file), events, options,
+              rate, status, fingerprint(out / "poses.json") if poses is not None else None]
     if "analyze" in args.redo or not records.current("analyze", inputs, outputs):
-        write_measurements(out, boxes, poses, status, cal, frames.fps(str(video)), events, guard, excursion)
+        result = write_measurements(out, boxes, poses, status, cal, rate, events, options, evidence)
+        report = result["pose_measurements"]
+        if report and report["hip_frames"] and not events.get("side"):
+            events["side"] = options["side"] = report["side"]
+            write_json(Path("data/events") / (video.stem + ".json"), events)
         records.done("analyze", inputs, outputs)
     summary = read_json(out / "summary.json")
     print(f"Metric measurements: {out / 'kinematics.csv'}; summary: {out / 'summary.json'}")
@@ -402,8 +555,8 @@ def run(args):
     print(f"Tracking: {q['tracked_pct']:.0f}% found, {q['filled_pct']:.0f}% filled, "
           f"{q['merged_pct']:.0f}% merged; longest loss/merge {q['longest_lost_or_merged_frames']} frames.")
     if status.startswith("extraction_failed"):
-        if backend == "tracked":
-            raise SystemExit("Tracked pose extraction failed. Metric tracking is saved. "
+        if backend in ("tracked", "stable"):
+            raise SystemExit(f"{backend.capitalize()} pose extraction failed. Metric tracking is saved. "
                              "Check the model and LiteRT error above before retrying.")
         raise SystemExit("MediaPipe exited without completing. Metric tracking is saved; "
                          "resume on the PC with --model, or import its CSV with --poses.")
@@ -413,6 +566,18 @@ def run(args):
         m = summary["pose_measurements"]
         print(f"Usable {m['side']} hip and ankle in {m['hip_and_ankle_frames']}/{m['interval_frames']} "
               f"measurement frames. Landmarks saved in {out / 'poses.csv'}.")
-        print(f"Observed {m['upkicks']} upkicks, {m['downkicks']} downkicks, "
+        gaps = [g for g in m["review_gaps"] if g["track_clean"] and not g["marked"]]
+        if gaps:
+            first = gaps[0]["first_frame"]
+            print(f'{len(gaps)} unmarked gaps on clean tracks listed in summary.json. '
+                  f'Optional review with --review-turn {first}.')
+        print(f"Measured {m['upkicks']} upkicks, {m['downkicks']} downkicks, "
               f"{m['complete_cycles']} paired cycles. See {out / 'kick_phases.csv'}.")
-    render_requested(args.render, video, boxes, cal, out, records, poses, top)
+    rts = getattr(args, "trajectory_rts", False)
+    if rts and poses is None:
+        raise SystemExit("--trajectory-rts requires an available pose CSV.")
+    trajectories = receipt = None
+    if poses is not None and (rts or {"pose", "pose-follow"}.intersection(args.render)):
+        trajectories, receipt = review_trajectories(video, boxes, poses, cal, out, records, summary, rts)
+    render_requested(args.render, video, boxes, cal, out, records, poses, top,
+                     trajectories=trajectories, trajectory_hash=receipt, rts=rts)

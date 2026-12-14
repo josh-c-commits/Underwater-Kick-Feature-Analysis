@@ -1,0 +1,8 @@
+{
+  "start_frame": 32,
+  "end_frame": 459,
+  "departure": {
+    "push_off_frame": 23
+  },
+  "video_sha256": "5ffc0b012cc87d9abf8964f753551ead16d6f3fc01c84caf2a41fd16c7d32e1d"
+}
