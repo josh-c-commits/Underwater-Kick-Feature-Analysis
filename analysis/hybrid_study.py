@@ -11,15 +11,8 @@ import pandas as pd
 from .cache import fingerprint, read_json, write_json
 from .pose_cache import project, threshold
 from .pose_experiment import loss, write_csv
-from .reconstruction import Trajectories, compare
+from .reconstruction import Trajectories, combine, compare
 from .validation import Evaluation
-
-
-def combine(linear, lomb):
-    """Keep only complete coordinates supported by both existing gap rules."""
-    xy = np.column_stack((linear[:, 0], lomb[:, 1]))
-    xy[~np.isfinite(xy).all(axis=1)] = np.nan
-    return xy
 
 
 def evaluate(tr, poses, visibility, limit):

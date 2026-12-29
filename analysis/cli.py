@@ -118,8 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--remove-turn", action="append", type=int, metavar="FRAME",
                        help="remove a manual mark and restore automatic evidence")
     p_run.add_argument("--render", nargs="+", default=[],
-                       choices=["calibration", "overlay", "spotlight", "follow", "pose", "pose-follow"],
-                       help="write only these optional pictures or videos")
+                       choices=["calibration", "overlay", "spotlight", "follow", "pose", "pose-follow",
+                                "comparison"],
+                       help="optional visuals. 'comparison' saves five clean views and a synchronized "
+                            "before/after video under out/<clip>/videos/")
     p_run.add_argument("--accept-verified-clicks", action="store_true",
                        help="confirm you have checked saved inputs after a change of video/reference")
 
@@ -315,6 +317,20 @@ def build_parser() -> argparse.ArgumentParser:
                          help="tracking csv; start each frame zoomed on the tracker's box instead "
                               "of following your own previous clicks")
 
+    motion = sub.add_parser("label-motion", help="review dense source frames near kick reversals")
+    motion.add_argument("clips", nargs="+", help="calibrated clips with existing hand labels")
+    motion.add_argument("--prepare", action="store_true", help="save frame queues only, without opening a window")
+    motion.add_argument("--windows-root", help="use saved window-tests/<clip>/mild predictions during preparation")
+    motion.add_argument("--settings", default="workflow.json")
+    motion.add_argument("--subset", choices=["centers", "turns", "regular", "dense", "all", "full"],
+                        default="all", help="all combines turn neighborhoods, regular samples and dense blocks")
+    motion.add_argument("--pair-only", action="store_true", help="request only hip and one foot point")
+    motion.add_argument("--fast", action="store_true", help="reuse one OpenCV window and preload the next frame")
+    motion.add_argument("--review-frame", type=int, metavar="FRAME",
+                        help="edit this frame of the first clip before resuming, using the fast picker")
+    motion.add_argument("--foot", choices=["foot_index", "ankle"], default="foot_index",
+                        help="one foot reference per label set (default matches the existing foot tip)")
+
     p_evaluate = sub.add_parser(
         "evaluate-track", help="score a tracking csv against hand labels from 'label'"
     )
@@ -428,6 +444,8 @@ def build_parser() -> argparse.ArgumentParser:
     experiment.add_argument("--gap-weight", type=float, default=1., help="experimental lambda")
     experiment.add_argument("--tau", type=float, default=.5, help="gap time scale in seconds")
     experiment.add_argument("--missing-cost", type=float, default=2., help="multiple of supported baseline RMSE")
+    experiment.add_argument("--joint-reconstruction", action="store_true",
+                            help="jointly select the X and depth gap models with confidence thresholds")
     experiment.add_argument("--mask", type=int, nargs="+", default=[], metavar="FRAMES",
                             help="also mask blocks around hand labels on the training baseline")
     experiment.add_argument("--bridge-seconds", type=float, default=.25, help="maximum internal bracket span")
@@ -782,14 +800,8 @@ def _run_calibrate(args) -> None:
 
 
 def _run_label(args) -> None:
-    import cv2
-    import pandas as pd
-
-    from . import pointpicker
-    from .frames import frame_count, frame_size
-    from .groundtruth import (box_view, follow_view, labels_path, preset_names, read_labels,
-                              sample_frames, write_labels)
-    from .review import FrameSource
+    from .frames import frame_count
+    from .groundtruth import labels_path, preset_names, sample_frames
 
     if args.sequence:
         a, b = args.sequence
@@ -809,24 +821,44 @@ def _run_label(args) -> None:
         names = DEFAULT_LABEL_SET
 
     out = args.out_csv or labels_path(args.input_video)
-    width, height = frame_size(args.input_video)
     targets = (sorted(set(args.frames)) if args.frames
                else sample_frames(frame_count(args.input_video), args.sample or 40))
+    _label_frames(args.input_video, out, targets, names, args.redo, args.boxes)
+
+
+def _label_frames(video, out, targets, names, redo=False, boxes_csv=None, *, initial=None):
+    """For an expansion, preserve previous human answers and request only missing points."""
+    import cv2
+    import pandas as pd
+    from . import pointpicker
+    from .frames import frame_size
+    from .groundtruth import box_view, follow_view, read_labels, write_labels
+    from .review import FrameSource
+
+    width, height = frame_size(video)
     labels = read_labels(out, width, height)
+    if initial is not None and not os.path.exists(out):
+        labels = initial
     todo = [f for f in targets
-            if args.redo or any(name not in labels.get(f, {}) for name in names)]
+            if redo or any(name not in labels.get(f, {}) for name in names)]
     if not todo:
-        print(f"All {len(targets)} frames already have {', '.join(names)} in {out}. "
-              "Use --redo to go through them again.")
-        return
+        if initial is None:
+            print(f"All {len(targets)} frames already have {', '.join(names)} in {out}. "
+                  "Use --redo to go through them again.")
+        else:
+            print(f"All {len(targets)} requested frames have hand labels for {', '.join(names)}.")
+        return True
     if len(todo) < len(targets):
         print(f"Resuming: {len(targets) - len(todo)} of {len(targets)} frames are already labelled.")
-    boxes = pd.read_csv(args.boxes).set_index("frame") if args.boxes else None
+    boxes = pd.read_csv(boxes_csv).set_index("frame") if boxes_csv else None
 
-    source = FrameSource(args.input_video, display_width=width)  # full resolution
+    requested = names
+    source = FrameSource(video, display_width=width)  # full resolution
     done = 0
     try:
         for number in todo:
+            if initial is not None:
+                names = [k for k in requested if k not in labels.get(number, {})]
             image = cv2.cvtColor(source.get(number), cv2.COLOR_RGB2BGR)
             if boxes is not None:
                 view = box_view(boxes.loc[number] if number in boxes.index else None, width, height)
@@ -860,6 +892,7 @@ def _run_label(args) -> None:
     left = len(todo) - done
     print(f"Labelled {done} frame(s); saved to: {out}"
           + (f"\n{left} left. Run the same command again to carry on." if left else ""))
+    return left == 0
 
 
 def _run_evaluate(args) -> None:
@@ -1062,6 +1095,10 @@ def main(argv=None) -> None:
 
     elif args.command == "label":
         _run_label(args)
+
+    elif args.command == "label-motion":
+        from .label_motion import run
+        run(args)
 
     elif args.command == "evaluate-track":
         _run_evaluate(args)

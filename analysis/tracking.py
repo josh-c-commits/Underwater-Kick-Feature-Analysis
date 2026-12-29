@@ -855,13 +855,14 @@ def boxes_from_candidates(
     motion=None,
     max_area_ratio: float = 3.0,
     min_area_ratio: float = 1.0 / 3.0,
+    *, area_prior=None,
 ) -> pd.DataFrame:
     """Association on already-detected candidates, as a BOX_COLUMNS table. Shared
     by detect_boxes and the reviewer, which reruns it after every keyframe edit."""
     from .association import associate
 
     table = associate(blobs, len(camera), fps, keyframes, motion, max_area_ratio,
-                      min_area_ratio, default_length=0.05 * width)
+                      min_area_ratio, default_length=0.05 * width, area_prior=area_prior)
     table["cam_dx"], table["cam_dy"] = camera[:, 0], camera[:, 1]
     table = table.reindex(columns=BOX_COLUMNS)
     table["area"] = table["area"].fillna(0)

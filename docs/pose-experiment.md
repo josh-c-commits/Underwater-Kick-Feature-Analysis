@@ -284,10 +284,10 @@ trustworthy observations. Keep both gap policies experimental.
 
 ### Second recording and remaining evidence
 
-As an additional diagnostic, freeze each selected crop and confidence pair and
-compare observed right-side positions on all 617 frames of `josh_back_01`. This
-recording had already informed development. It lacks matching calibration and wall
-timing, so its results cannot establish generalization or metric speed accuracy.
+This early diagnostic froze each selected crop and confidence pair and
+compared observed right-side positions on all 617 frames of `josh_back_01`.
+At the time, the recording had already informed development and lacked a
+matching calibration and wall timing. The table therefore reports pixels.
 The study's local `back-development.json` gives pixel residuals against the placed
 nose, hip and toe after clean-track and confidence checks. No bridging was used.
 
@@ -302,24 +302,96 @@ The filters-off configuration also reported two points explicitly marked invisib
 Even its 389 clean pairs fall short of two thirds of the whole back recording.
 No production change follows from these checks.
 
-The local `out/pose-experiments/development/labels/` directory starts with a copy
-of the existing labels. The accompanying `annotation-queue.csv` lists 239 missing
-hip decisions and 254 ankle decisions across a mid-swim sequence and the difficult
-tail. These are pending human checks. Mark obscured points invisible and leave
-unreviewed frames blank. The picker resumes from the copy. The commands below
-keep these labels separate from the originals.
+Both recordings now have their own calibration and marked interval. The
+confirmed departures at Front 23 and Back 39, followed by the 0.15 s guard,
+give **Front 32–459** and **Back 48–523** inclusive. The earlier request for
+Front labels on frames 480–592 would sample after the underwater swim ended.
+The [dense study](dense-motion-results.md) used the guarded intervals and
+[six-point labels](measurement-validation.md#dense-labels-around-reversals).
+Its losses use different targets and normalization. Keep the pixel table for
+historical comparison and reserve a fresh calibrated swim for validation.
+
+## Joint reconstruction
+
+The experimental flag `experiment-pose --joint-reconstruction` lets one
+Bayesian search choose the crop while an exhaustive inner grid chooses the
+confidence cutoffs and reconstruction method together. The four choices per
+axis give 16 ordered pairs, plus a direct control. For example,
+`quadratic_lomb` uses a local quadratic for distance X and a Lomb–Scargle
+assisted fit for depth Y. A single name applies the same model to both axes.
+Each fit is computed once and reused for mixed pairs. A reconstructed
+position requires support for both coordinates. Maximin gets the same
+inner choices. Both share the established loss, coverage rules and
+training-only normalization. The two-parameter control still uses the
+original objective. Omitting the flag retains the separate searches.
+
+Local quadratic and cubic least squares use observed samples within 0.20 s
+outside each gap boundary, with centered, rescaled presentation times.
+As in the harmonic method, a linear correction makes the curve meet the
+measured endpoints exactly. Fits need eight observations, two on each side,
+and a well-conditioned full-rank design. No method crosses tracking failures,
+extrapolates or earns extra observed coverage. The default maximum bracket
+span is 0.25 s. The polynomial window is provisional. These changes leave
+production speed, kick timing and cadence unchanged.
+
+### Validate X and Y without rerunning the detector
+
+For the two recorded development swims, use the frozen forward-length,
+mild-color controls from the [window study](window-study.md). The model
+path verifies the cached inputs. The command uses the saved tensors.
 
 ```bash
-uv run python -m analysis label data/normalized/josh_front_01.mp4 \
-  out/pose-experiments/development/labels/josh_front_01.csv \
-  --sequence 320 460 --landmarks left_hip left_ankle
-uv run python -m analysis label data/normalized/josh_front_01.mp4 \
-  out/pose-experiments/development/labels/josh_front_01.csv \
-  --sequence 480 592 --landmarks left_hip left_ankle
+uv run python -m analysis.axis_study josh_front_01 josh_back_01 \
+  --study out/pose-experiments/studies/5017a3ea5a05429f06d8/budget-14 \
+  --model models/pose_landmarker_full.task
 ```
 
-Repeat the study with `--labels-dir out/pose-experiments/development/labels`
-after annotation. Check repeated-click uncertainty, reversals and false accelerations
-before interpreting instantaneous speed. Confirm the eligible interval independently
-of predictions. Reserve a fresh calibrated swim with wall timing and independent
-labels for the final frozen comparison.
+Each `out/pose-experiments/axis-tests/<clip>/<fingerprint>/` contains
+
+- `natural.csv` with each ordered pair's supported X and depth errors, total
+  loss, speed errors, support counts and gap terms. The method directories
+  record each trajectory, observation source and speed interval.
+- `masked.csv` with one block removed at a time across **all** joints before
+  smoothing and frequency estimation. `matched.csv` restricts error comparisons
+  to the same originally observed labeled targets recovered by all four
+  methods. It reports separate hip and all-landmark comparisons in cm.
+- `drift.csv` and `drift-targets.csv` with whole-swim shape checks. Each
+  interior hip click is withheld in turn and predicted from the other clicks.
+  This tests whether a curve describes a swim. It cannot measure performance
+  on an unseen recording or supply the detector with manual labels.
+- `hip-axes.png` and `review.mp4` with a synchronized crop, linear review
+  markers and a graph. The dashed display trend uses all hip clicks. Use
+  the withheld-click errors for quantitative comparisons.
+
+### Development results
+
+For a single hidden block of 11 frames at a time, the common targets were
+21 of 24 tested hip labels on Front 01 and 9 of 19 on Back 01. Horizontal
+and depth RMSE are in cm, with lower values better.
+
+| Method | Front X | Front Y | Back X | Back Y |
+|---|---:|---:|---:|---:|
+| Linear | 3.51 | 4.22 | 3.77 | 2.96 |
+| Lomb–Scargle | 3.64 | 3.68 | 4.88 | 2.18 |
+| Quadratic | 3.47 | 3.89 | 3.52 | 2.49 |
+| Cubic | 3.51 | 3.88 | 4.44 | 2.59 |
+
+Quadratic X with harmonic Y gave combined hip RMSE of 5.06 and 4.14 cm.
+The earlier linear X with harmonic Y gave 5.08 and 4.36 cm. Differences
+at one and five hidden frames were smaller and the ranking varied. Linear
+recovered one additional 11-frame front target. The matched comparison
+excludes that point.
+
+For whole-swim hip trends, withholding one click at a time gave line /
+quadratic / cubic depth RMSE of 10.85 / 7.47 / 7.13 cm on Front and
+7.70 / 7.52 / 7.72 cm on Back. Corresponding X errors were 11.41 / 3.69 /
+2.56 cm and 13.32 / 5.36 / 3.18 cm. The broad trajectory can curve even
+when the preferred local gap model is different.
+
+On natural gaps, Front gained three position targets and one speed interval,
+all involving frame 43. The quadratic X / harmonic Y loss increased from 0.941
+to 1.311. Back gained no scored targets and tied at 1.253, below the coverage
+floor. Both clips influenced development. The subsequent [dense search](dense-motion-methods.md)
+expanded the 17 choices here to 32 by varying the spectral window and adding
+confidence-weighted smoothing. See the [held-out results](dense-motion-results.md)
+and [remaining validation work](experiment-queue.md).

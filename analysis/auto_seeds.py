@@ -91,7 +91,8 @@ def _gap_edges(good, keys):
                 yield a, b, anchors, b-1, range(b, end)
 
 
-def _proposals(boxes, blobs, keys, poses, presence, times, size, side, policy, counts):
+def _proposals(boxes, blobs, keys, poses, presence, times, size, side, policy, counts,
+               trigger=None, seed_ok=None):
     """Try one verified detection on each side of a gap. Never promote a filled position."""
     good = clean(boxes)
     camera = np.column_stack(camera_path(boxes))
@@ -103,11 +104,18 @@ def _proposals(boxes, blobs, keys, poses, presence, times, size, side, policy, c
     if not direction:
         return
 
-    for a, b, anchors, edge, frames in _gap_edges(good, keys):
+    regions = good if trigger is None else ~trigger
+    for a, b, anchors, edge, frames in _gap_edges(regions, keys):
         best = None
         for i in frames:
-            if abs(times[i]-times[edge]) > policy.search_s or not good[i]:
+            if abs(times[i]-times[edge]) > policy.search_s:
                 break
+            if not good[i]:
+                if trigger is None:
+                    break
+                continue
+            if seed_ok is not None and not seed_ok[i]:
+                continue
             if np.min(abs(times[manual]-times[i])) < policy.separation_s:
                 continue
             counts["screened"] += 1
@@ -178,9 +186,12 @@ def _validate_trial(old, new, a, b):
 
 
 def refine(blobs, camera, fps, size, keyframes, poses, presence, times, side,
-           policy=SeedPolicy(), *, baseline=None):
+           policy=SeedPolicy(), *, baseline=None, trigger=None, seed_ok=None):
     """Replay the human track, then try sparse automatic seeds without modifying any inputs."""
     n = len(camera)
+    for mask in (trigger, seed_ok):
+        if mask is not None and (mask.shape != (n,) or mask.dtype != bool):
+            raise ValueError("Expected one boolean flag per tracked frame.")
     keys = sorted(keyframes, key=lambda k: k.frame)
     if not any(not k.absent for k in keys):
         raise ValueError("Automatic seeds require a manual swimmer selection.")
@@ -209,7 +220,8 @@ def refine(blobs, camera, fps, size, keyframes, poses, presence, times, side,
         except AssertionError as err:
             raise ValueError("Candidates and manual marks do not reproduce the pilot track.") from err
     counts = Counter()
-    options = list(_proposals(original, blobs, keys, poses, presence, times, size, side, policy, counts))
+    options = list(_proposals(original, blobs, keys, poses, presence, times, size, side, policy, counts,
+                              trigger, seed_ok))
     options.sort(key=lambda x: (x["gap_start"]-x["gap_end"], x["error_lengths"]))
     accepted = []
     result = original.copy()

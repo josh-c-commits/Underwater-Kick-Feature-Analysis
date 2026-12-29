@@ -6,9 +6,16 @@ using pool markings, and detects upkicks and downkicks from ankle motion
 relative to the hip. The aim is to study how cadence, amplitude and the timing
 of the body wave relate to forward speed.
 
-[Quickstart](#quickstart) · [Pose options](#extract-and-inspect-poses) ·
-[Outputs](#output-files) · [Measurement definitions](docs/measurement-validation.md) ·
-[Filming guide](docs/filming.md)
+[Quickstart](#quickstart) · [Comparison videos](#before-and-after-videos) ·
+[Outputs](#output-files) · [Dense labels](#label-and-evaluate-a-swim) ·
+[Filming guide](docs/filming.md) · [Change history](CHANGELOG.md)
+
+**Which settings should I use?** Keep the default `stable` model for measurement.
+The joint Bayesian search lowered loss by 9.9% when it could tune on both
+development swims. When each swim was held out in turn, mean loss rose by
+12.9% relative to stable. The [results](docs/dense-motion-results.md) explain
+the trade-off between position, speed and the number of usable frames.
+The [decision record](docs/measurement-decisions.md) defines the measurements.
 
 ## What works on the development swims
 
@@ -24,8 +31,11 @@ These counts exclude estimates and use the same guarded interval for each method
 
 Lower [study loss](docs/pose-experiment.md) means a better combined score for
 position, interval speed and missing observations under the trial weights.
-Both swims influenced development. Sparse labels support comparisons of average
-speed between clicks. Instantaneous speed and kick timing still need denser labels.
+The table uses the original sparse labels. The separate [dense motion study](docs/dense-motion-results.md)
+uses 2,567 positions across six landmarks, including the ankle, with a new
+normalization and leave-one-swim-out checks. Its loss values use a different
+reference. Both swims influenced development. Adjacent hand clicks remain
+sensitive to small placement errors when converted to instantaneous speed.
 **Back 01 falls short of the experimental two-thirds coverage target.** Only
 281 of 476 frames passed the tracking checks, even before pose filtering.
 
@@ -38,8 +48,10 @@ speed between clicks. Instantaneous speed and kick timing still need denser labe
 - [Automatic seeds](docs/auto-seeds.md) raised coverage from 359 to 444 of 547
   frames on an unlabeled third swim. Three manual seeds reached 467. Identity
   still needs review, so automatic seeds remain a separate experiment.
-- The [optimizer and reconstruction trials](docs/pose-experiment.md) keep
-  linear, Lomb–Scargle and hybrid estimates separate from measured positions.
+- The [optimizer and reconstruction trials](docs/pose-experiment.md#joint-reconstruction)
+  compare linear, quadratic, cubic and Lomb–Scargle-assisted fits separately
+  for horizontal position and depth. Estimated positions remain separate
+  from measured positions.
   The [cadence-only fallback](docs/measurement-validation.md#cadence-only-fallback)
   requires matching validation evidence and cannot create kick events.
 
@@ -95,7 +107,7 @@ Before the first run, set the pool distances in [workflow.json](workflow.json).
 
 ```bash
 uv sync --locked
-uv run python -m analysis run path/to/swim.mp4 --model models/pose_landmarker_full.task --render pose-follow
+uv run python -m analysis run path/to/swim.mp4 --model models/pose_landmarker_full.task --render comparison
 ```
 
 For tracking and calibration alone, use `--defer-pose` in place of the model
@@ -110,6 +122,14 @@ frame. Separately, press **p** on the frame the feet leave the wall, or **a** on
 if the recording already starts clear of push-off. Enter saves. The new human
 inputs are saved; unchanged clips do not prompt again. An existing track doesn't
 need a wall mark until you want kick measurements.
+
+**During the first conversion**, a full-resolution 4K HDR recording can take
+several minutes. In a terminal, FFmpeg shows the frame count, video time and
+processing speed. Video time measures progress through the recording. Let one
+conversion finish before retrying that clip. The pipeline saves the finished
+MP4 and then its JSON under `data/normalized/`. A leftover `.pending-*` directory
+from an interrupted run is incomplete. Repeating the command reuses completed
+stages. Redirected runs keep the conversion progress line quiet.
 
 [workflow.json](workflow.json) contains the physical mark distances for the documented
 pool (in metres), the surface region to ignore on new recordings, and the camera
@@ -182,10 +202,47 @@ the right side in pink, or `--render pose` for the full frame. Both videos are
 optional. With no model, `run` reuses verified landmarks when available.
 `--defer-pose` prevents new inference even with a configured model.
 
+### Before and after videos
+
+Add `--render comparison` to a run with a model or a completed pose CSV.
+
+```bash
+uv run python -m analysis run josh_front_01 --model models/pose_landmarker_full.task --render comparison
+```
+
+Open **`out/<clip>/videos/comparisons.html`** in a browser. The page labels
+the two synchronized views **Before** and **After** and links the five
+individual views underneath. Keep the page and its MP4s together when moving
+them. The videos contain no timers, captions, tracking outlines or legends.
+
+| File in `videos/` | What to inspect |
+|---|---|
+| `01-before-plain.mp4` | Full normalized frame in its original playback orientation. |
+| `02-after-spotlight.mp4` | Color around the tracked swimmer, dim gray elsewhere. A lost track restores the whole frame to color. |
+| `03-after-follow.mp4` | A moving close-up with fixed zoom. It uses the same crop as both annotated views. |
+| `04-after-annotated.mp4` | Detected joints on the swimmer. Yellow indicates left, pink indicates right. |
+| `05-after-annotated-with-interpolation.mp4` | The same detections plus green diamonds for supported hip and ankle estimates. |
+| `06-before-after.mp4` | Plain footage on the left, view 05 on the right, paired by source frame. |
+
+The follow camera can move through a tracking gap, and a visible joint can
+fail a measurement check. Use the [measurement tables](#output-files) for
+coverage. Each view has its own reuse record in `.cache/comparison.json`.
+The original diagnostic renders remain available. For an uncalibrated
+recording, [`analysis.pose_preview`](docs/window-study.md#preview-a-swim-without-labels)
+accepts the same flag and writes to `<out>/videos/`.
+
+### Trajectory reviews
+
 Pose reviews keep the detected skeleton and draw **green diamonds marked EST**
 for estimated hip or ankle positions during short, supported gaps. These markers
-use linear interpolation in stabilized image coordinates. They never count as
-observations for speed, coverage or kick measurements.
+use linear interpolation in stabilized image coordinates. The two bounding
+observations must be at most 0.25 s apart on the same uninterrupted clean
+track. Estimates never count as observations for speed, coverage or kick
+measurements.
+
+In the clean comparison, green diamonds appear without text. The two annotated
+views are identical if no gap qualifies. Requesting RTS separately leaves the
+linear comparison unchanged.
 
 **Joint RTS smoothing is off by default.** Add `--trajectory-rts` to `run` for
 an independent offline hip and ankle trajectory export. With a pose render,
@@ -211,6 +268,7 @@ Each run writes to `out/<clip>/`.
 | `boxes.csv` and `run.json` | Tracking coordinates, quality flags and stage reuse records. |
 | `stable/windows.csv`, `stable/pilot/raw.npz`, `stable/mild/raw.npz` | Crop diagnostics and both unfiltered inference passes, including frame times, presence and model tensors. Each archive has a JSON receipt. |
 | `poses.csv` and `poses.json` | Full-frame landmarks and a record of the video, track, model, extraction method and CSV used for reuse checks. Missing poses have blank landmarks. |
+| `videos/` | `--render comparison` writes plain, spotlight, follow, annotated, annotated with interpolation and side-by-side MP4s, plus a local viewing page. |
 | `pose-follow.mp4` and `annotated.mp4` | Optional close-up and full-frame pose reviews. A blank skeleton means no joints passed the visibility check for that view. |
 | `joint-trajectories.csv` and optional `joint-trajectories-rts.csv` | Per-frame review coordinates, side, observed flags and separate hip and ankle sources. Calibrated runs include pool coordinates as well as full-frame pixels. |
 | `kinematics.csv` | One row per frame, including elapsed time. With pose, use `hip_speed_m_s` for forward motion, `speed_quality` and its support frames for reliability, and phase/cycle IDs to join events. |
@@ -257,6 +315,26 @@ Standalone `analyze --diagnostic` allows pixel-only tracking checks; `--box-rhyt
 explicitly requests the old centroid periodogram. Neither measures individual kicks.
 See [filming guidance](docs/filming.md) for setting up the camera and pool marks.
 
+## Label and evaluate a swim
+
+For a new recording, follow the [ankle labeling guide](docs/measurement-validation.md#dense-labels-around-reversals).
+The fast picker asks for the nose and the near-side wrist, shoulder, hip, knee
+and ankle. It hides predictions and saves each confirmed frame. The
+[label history](data/motion-labels/README.md) explains which files to use for
+the two existing swims.
+
+| Question | Where to start |
+|---|---|
+| How are speed, kick phases and coverage defined? | [Measurement and validation guide](docs/measurement-validation.md) |
+| Which changes are safe to use in a normal run? | [Change history](CHANGELOG.md) and [experiment status](docs/experiment-queue.md) |
+| Which curve fits a short gap in each axis? | [Axis comparisons](docs/pose-experiment.md#joint-reconstruction) |
+| How do we compare tracking, color, confidence, anatomy and reconstruction together? | [Dense study methods](docs/dense-motion-methods.md) and [held-out results](docs/dense-motion-results.md) |
+
+The repository includes hand labels, example calibration and timing inputs,
+and tests. Raw footage, model weights, cached predictions, local HTML reports
+and generated videos stay outside Git. The [reproduction guide](docs/dense-motion-methods.md#reproduction-and-outputs)
+lists what to retain from the original runs.
+
 ## Known limitations
 
 - A pose can pass the visibility check with a foot in the wrong place. This
@@ -298,12 +376,18 @@ private videos are only needed to repeat the real-swim comparisons.
 | `analysis/analysis.py` | Kinematics and summary metrics |
 | `analysis/overlay.py` | Checking overlays and calibration stills |
 | `analysis/export.py` | Spotlight and follow videos of the swimmer |
+| `analysis/comparison.py` | Clean views, synchronized before/after video and per-clip viewing page |
+| `analysis/label_motion.py` and `motion_picker.py` | Frame selection, fast six-point labeling, correction and resume |
 | `analysis/pointpicker.py` | Zoomable click windows for seeding, calibration and labelling |
 | `analysis/pose_extraction.py` | MediaPipe landmarks on square, smoothed, optionally upright crops |
 | `analysis/tracked_pose.py` | CPU inference on a tracked crop using the landmark network inside a Pose Landmarker model |
 | `analysis/stable_pose.py`, `stable_crop.py`, `crop_guidance.py`, `reach_filter.py` | Shared two-pass inference, crop placement and projected length |
 | `analysis/joint_trajectories.py` and `rts.py` | Review-only estimates and optional backward smoothing |
 | `analysis/pose_experiment.py` and `reconstruction.py` | Nested search and held-out reconstruction comparisons |
+| `analysis/axis_study.py` and `axis_review.py` | Matched gap tests, hip traces and synchronized reviews |
+| `analysis/tracking_trials.py`, `reliability_*.py`, `overlap_study.py` | Offline association, extra seeds and multi-person tracking checks |
+| `analysis/confidence_fit.py` and `confidence_study.py` | Calibration of measurement uncertainty and experimental joint smoothing |
+| `analysis/motion_*.py` | Dense study inputs, cached predictions, scoring, search, held-out replay and reports |
 | `analysis/annotate.py` | Full-frame and close-up landmark overlays |
 | `analysis/frames.py` | Video reading and background compositing |
 | `analysis/cli.py` | Command-line interface |

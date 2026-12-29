@@ -1,0 +1,13 @@
+{
+  "video": "5ffc0b012cc87d9abf8964f753551ead16d6f3fc01c84caf2a41fd16c7d32e1d",
+  "original_labels": "0c54deba89d9bfb73423546e752637a35eee3e17578236239ad3b9afae205b80",
+  "side": "left",
+  "landmarks": [
+    "nose",
+    "left_wrist",
+    "left_shoulder",
+    "left_hip",
+    "left_knee",
+    "left_ankle"
+  ]
+}

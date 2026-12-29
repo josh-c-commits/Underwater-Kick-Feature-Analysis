@@ -1,0 +1,58 @@
+{
+  "confirmation": "Reviewer confirmed the final clicks on both swims were ankles.",
+  "source": "data/motion-labels/foot_index/josh_front_01.csv",
+  "video": "5ffc0b012cc87d9abf8964f753551ead16d6f3fc01c84caf2a41fd16c7d32e1d",
+  "labels": "c68a658989c8e90ae22bd364f0fd6f54e0d2cfa24b8ddd831b11c588b15f12ee",
+  "queue": "28cf97d0dcc73590a7a867f1e1ab00c9f10fc55052f37e8066f7361223315e2a",
+  "clicked": "ankle",
+  "stored": "foot_index",
+  "exceptions": null,
+  "points": [
+    {
+      "landmark": "nose",
+      "placed": 236,
+      "hidden": 0,
+      "unanswered": [],
+      "omitted": []
+    },
+    {
+      "landmark": "left_wrist",
+      "placed": 236,
+      "hidden": 0,
+      "unanswered": [],
+      "omitted": []
+    },
+    {
+      "landmark": "left_shoulder",
+      "placed": 236,
+      "hidden": 0,
+      "unanswered": [],
+      "omitted": []
+    },
+    {
+      "landmark": "left_hip",
+      "placed": 236,
+      "hidden": 0,
+      "unanswered": [],
+      "omitted": []
+    },
+    {
+      "landmark": "left_knee",
+      "placed": 236,
+      "hidden": 0,
+      "unanswered": [],
+      "omitted": []
+    },
+    {
+      "landmark": "left_ankle",
+      "placed": 235,
+      "hidden": 0,
+      "unanswered": [
+        32
+      ],
+      "omitted": []
+    }
+  ],
+  "frames": 236,
+  "initial_copy": "2fc2bb74abd740b375a98db95422d9fafc0663712aced727c4d2a17d819df53d"
+}

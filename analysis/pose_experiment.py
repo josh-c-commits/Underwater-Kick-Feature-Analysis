@@ -16,7 +16,7 @@ from .landmarks import DEFAULT_VISIBILITY_THRESHOLD
 from .pose_cache import ROOT, VERTICAL, PredictionCache, project, threshold
 from .pose_extraction import DEFAULT_MIN_PRESENCE
 from .pose_tuning import WEIGHTS, objective
-from .reconstruction import ESTIMATORS, Trajectories, masked_points
+from .reconstruction import AXES, ESTIMATORS, Trajectories, masked_points
 from .search import GRID, INITIAL, propose, propose_point
 from .validation import Evaluation
 from .workflow import model_settings
@@ -75,6 +75,7 @@ def score(point, pair, clips, method, scales, weight, tau):
         crop=point,
         thresholds=pair,
         method=method,
+        axes=AXES[method],
         clips=by_clip,
         feasible=feasible,
         hard_feasible=feasible and hard,
@@ -88,8 +89,9 @@ def best(rows, hard=False):
     return min((r for r in rows if r[gate]), key=lambda r: r["loss"], default=None)
 
 
-def search(evaluate, trials, seed, pairs, scales, weight, tau, control_evaluate=None):
-    """Independent, equal-budget acquisition histories. Only raw evaluations are shared."""
+def search(evaluate, trials, seed, pairs, scales, weight, tau, control_evaluate=None, *, joint=False):
+    """Optimize both axes and thresholds inside each crop, or retain separate legacy arms."""
+    methods = tuple(AXES) if joint else ESTIMATORS
     histories = {}
     baseline = control_evaluate or evaluate
     control = []
@@ -108,7 +110,9 @@ def search(evaluate, trials, seed, pairs, scales, weight, tau, control_evaluate=
         arm: score(point, BASE, baseline(point)["grid"][BASE], "direct", scales, weight, tau)
         for arm, point in (("production", START[0]), ("control", old))
     }
-    for arm in (*ESTIMATORS, "maximin"):
+    arms = ("joint", "maximin") if joint else (*ESTIMATORS, "maximin")
+    for arm in arms:
+        candidates = methods if arm in ("joint", "maximin") else (arm,)
         seen, values, deficits = [], [], []
         for step in range(trials):
             if step < len(START):
@@ -125,15 +129,19 @@ def search(evaluate, trials, seed, pairs, scales, weight, tau, control_evaluate=
             if arm == "maximin":
                 evaluate(point)
                 continue
-            rows = [assess(point, pair, arm) for pair in pairs]
+            rows = [assess(point, pair, m) for pair in pairs for m in candidates]
             winner = best(rows)
             values.append(winner["loss"] if winner else None)
             deficits.append(max(0, 2 / 3 - max(row["min_coverage"] for row in rows)))
         histories[arm] = seen
-        for method in ESTIMATORS if arm == "maximin" else [arm]:
-            key = "maximin_" + method if arm == "maximin" else arm
-            winners[key] = best(assess(p, pair, method) for p in seen for pair in pairs)
-    return dict(histories=histories, original_control=control, selected=winners)
+        if joint:
+            key = "maximin_joint" if arm == "maximin" else arm
+            winners[key] = best(assess(p, pair, m) for p in seen for pair in pairs for m in methods)
+        else:
+            for method in candidates:
+                key = "maximin_" + method if arm == "maximin" else arm
+                winners[key] = best(assess(p, pair, method) for p in seen for pair in pairs)
+    return dict(histories=histories, original_control=control, selected=winners, methods=methods)
 
 
 def evaluate_crop(bank, point, pairs, limit, weights, control=False):
@@ -199,7 +207,7 @@ def summarize(folder, result, evaluate, pairs, scales, args, control_evaluate=No
     baseline = (control_evaluate or evaluate)(START[0])["grid"][BASE]
     result["unique_crops"] = len(points)
     sensitivity, rows = [], []
-    for method in ESTIMATORS:
+    for method in result["methods"]:
         for multiple in sorted({1.0, 2.0, 3.0, args.missing_cost}):
             fixed = reference(baseline, multiple)
             ratios = {args.gap_weight / args.tau}
@@ -246,6 +254,10 @@ def summarize(folder, result, evaluate, pairs, scales, args, control_evaluate=No
                             presence=pair[0],
                             visibility=pair[1],
                             method=method,
+                            x_method=AXES[method][0],
+                            depth_method=AXES[method][1],
+                            **{axis + "_supported_rmse": clips[name]["estimates"][method][axis]["supported_rmse"]
+                               for axis in ("x", "depth")},
                             clip=name,
                             mean_loss=candidate["loss"],
                             feasible=candidate["feasible"],
@@ -305,7 +317,7 @@ def audit(folder, bank, selected, scales, args, controls=None):
                 counts=stats["counts"],
                 spectrum=stats["spectrum"],
                 paired_estimators={
-                    m: loss(stats, m, scales, args.gap_weight, args.tau) for m in ESTIMATORS
+                    m: loss(stats, m, scales, args.gap_weight, args.tau) for m in trajectories.methods
                 },
             )
             trajectory, speed = details[method]
@@ -353,6 +365,7 @@ def experiment(args):
     if set(weights) != set(WEIGHTS) or any(not np.isfinite(v) or v <= 0 for v in weights.values()):
         raise SystemExit("Invalid original control weights.")
     pairs = sorted(set(product(args.presence, args.visibility)))
+    methods = tuple(AXES) if args.joint_reconstruction else ESTIMATORS
     videos = [
         fingerprint(Path("data/normalized") / (Path(n).stem + ".mp4")) for n in args.clips + args.holdout
     ]
@@ -365,7 +378,7 @@ def experiment(args):
             for name in names:
                 d = Evaluation(name, settings, events_dir=args.events_dir, labels_dir=args.labels_dir)
                 cache = PredictionCache(d, Path(model), stack)
-                yield cache, Trajectories(d, cache.times)
+                yield cache, Trajectories(d, cache.times, methods=methods)
 
         def banks(names):
             original = list(prepare(names))
@@ -405,6 +418,7 @@ def experiment(args):
             missing_multiple=args.missing_cost,
             bridge_seconds=args.bridge_seconds,
             initial=START,
+            reconstruction={m: AXES[m] for m in methods},
         )
         folder = ROOT / "studies" / digest(recipe)[:20]
         write_json(folder / "recipe.json", recipe)
@@ -412,7 +426,8 @@ def experiment(args):
         original = (saved_evaluator(folder / "control", controls, [BASE], args.bridge_seconds, weights)
                     if controls else None)
         scales = reference((original or evaluate)(START[0])["grid"][BASE], args.missing_cost)
-        result = search(evaluate, args.trials, args.seed, pairs, scales, args.gap_weight, args.tau, original)
+        result = search(evaluate, args.trials, args.seed, pairs, scales, args.gap_weight, args.tau, original,
+                        joint=args.joint_reconstruction)
         out = folder / f"budget-{args.trials}"
         result.update(scales=scales, recipe=digest(recipe), trials_per_arm=args.trials)
         summarize(out, result, evaluate, pairs, scales, args, original)

@@ -122,3 +122,20 @@ The saved experiment includes `auto-seeds/comparison.csv` (per-frame flags),
 and `recovery-slow.mp4` (frames 361–547 at quarter speed). The 2×2 comparison
 shows a central 16:9 strip across each model crop with all accepted landmarks
 in view. Use `preview.mp4` for the full square crop and the filtered points.
+
+## Later tracking checks on Back 02
+
+Each comparison below covers all 547 frames of the same uncalibrated clip.
+The automatic variants start from the same manual click at frame 145.
+
+| Track | Observed hip and ankle pairs |
+|---|---:|
+| Original manual seed only | 359 |
+| Gap-triggered extra seed at frame 401 | 444 |
+| Uncertainty-triggered seeds at the 2% threshold | 445 |
+| Adaptive silhouette area alone | 447 |
+| Three manual seeds at frames 145, 380 and 430 | 467 |
+
+These are separate replays. Pair counts measure availability and cannot
+confirm identity or position accuracy. See the [tracking experiment](dense-motion-methods.md#tracking-experiment)
+for the uncertainty calculation and straight-swimmer area update.

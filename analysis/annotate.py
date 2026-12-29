@@ -24,7 +24,7 @@ SIDE_COLOURS = {"left": (35, 209, 255), "right": (255, 116, 225)}
 ESTIMATE_COLOUR = (162, 255, 54)
 
 
-def draw_estimates(image, row, crop, *, include_observed=False):
+def draw_estimates(image, row, crop, *, include_observed=False, labels=True):
     """Project review-only coordinates into the exact displayed rectangle."""
     if row is None:
         return
@@ -51,7 +51,8 @@ def draw_estimates(image, row, crop, *, include_observed=False):
                 cv2.circle(image, pt, round(7*scale), colour, weight, cv2.LINE_AA)
             else:
                 cv2.drawMarker(image, pt, colour, mark, round(22*scale), weight, cv2.LINE_AA)
-            cv2.putText(image, label, origin, font, .52*scale, colour, weight, cv2.LINE_AA)
+            if labels:
+                cv2.putText(image, label, origin, font, .52*scale, colour, weight, cv2.LINE_AA)
 
 
 def _row_to_points(row, style, width, height, threshold):

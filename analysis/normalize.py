@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from typing import List, Optional
@@ -193,7 +194,7 @@ def median_frame(video_path: str, samples: int = 9) -> np.ndarray:
 def probe(video_path: str) -> dict:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=width,height,pix_fmt,color_transfer,color_primaries", "-of", "json",
+         "stream=width,height,pix_fmt,color_transfer,color_primaries,duration", "-of", "json",
          video_path],
         capture_output=True, text=True, check=True,
     ).stdout
@@ -252,17 +253,27 @@ def normalize_video(
         # Below a twentieth of a degree, rotating would only soften the image.
         rotate = roll if abs(roll) >= 0.05 else 0.0
 
+    # Full-resolution HDR conversion can take minutes. Let FFmpeg refresh its
+    # status line in a terminal, keeping batch runs quiet and errors captured.
+    interactive = sys.stderr is not None and sys.stderr.isatty()
+    if interactive:
+        duration = f", {stream['duration']} s" if stream.get("duration") else ""
+        print(f"Normalizing {os.path.basename(input_path)} "
+              f"({stream['width']}x{stream['height']}{duration}). This can take several minutes.",
+              file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         cube = os.path.join(tmp, "hlg_to_sdr.cube")
         if hlg:
             write_cube(cube)
-        cmd = ["ffmpeg", "-y", "-i", input_path, "-vf", filter_chain(hlg, rotate, width, cube),
+        progress = ["-loglevel", "error", "-stats"] if interactive else []
+        cmd = ["ffmpeg", *progress, "-y", "-i", input_path, "-vf", filter_chain(hlg, rotate, width, cube),
                "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                "-color_range", "tv", "-an", output_path]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=not interactive, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg normalization failed:\n{result.stderr}")
+        detail = result.stderr or f"ffmpeg exited with code {result.returncode}. See output above."
+        raise RuntimeError(f"ffmpeg normalization failed:\n{detail}")
 
     cap = cv2.VideoCapture(output_path)
     out_w, out_h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))

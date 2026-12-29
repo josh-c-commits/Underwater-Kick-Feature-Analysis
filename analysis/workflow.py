@@ -579,5 +579,17 @@ def run(args):
     trajectories = receipt = None
     if poses is not None and (rts or {"pose", "pose-follow"}.intersection(args.render)):
         trajectories, receipt = review_trajectories(video, boxes, poses, cal, out, records, summary, rts)
-    render_requested(args.render, video, boxes, cal, out, records, poses, top,
+    if "comparison" in args.render:
+        if poses is None:
+            raise SystemExit("Pose is deferred: --render comparison needs a completed pose CSV. "
+                             "Metric tracking and the summary are saved.")
+        from .comparison import render_comparison
+        # The fifth view always shows linear gap fills. A separately requested RTS
+        # review must never change that video or replace the detected landmarks.
+        linear = trajectories
+        if rts or linear is None:
+            linear, _ = review_trajectories(video, boxes, poses, cal, out, records, summary, False)
+        render_comparison(video, boxes, poses, linear, out)
+    render_requested([name for name in args.render if name != "comparison"],
+                     video, boxes, cal, out, records, poses, top,
                      trajectories=trajectories, trajectory_hash=receipt, rts=rts)

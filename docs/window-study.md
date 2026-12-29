@@ -120,8 +120,13 @@ uv run python -m analysis normalize-video data/raw/josh_back_02.mov "$d/josh_bac
 uv run python -m analysis track "$d/josh_back_02.mp4" "$d/review/boxes.csv" --stabilize \
   --keyframes "$d/review/seed.json" --seed-at 145 2680 1168 --seed-at 380 1684 1132 --seed-at 430 1488 1107
 uv run python -m analysis.pose_preview "$d/josh_back_02.mp4" "$d/review/boxes.csv" \
-  --model models/pose_landmarker_full.task --out "$d/review"
+  --model models/pose_landmarker_full.task --out "$d/review" --render comparison
 ```
+
+The optional `--render comparison` also saves the [clean comparison videos](../README.md#before-and-after-videos)
+in `$d/review/videos/`. Open `comparisons.html` there. This example follows
+the three manual seeds above. The [automatic seed experiment](auto-seeds.md)
+starts from the single click at frame 145, so the two follow views can differ.
 
 The whole clip is for visual inspection. Counts include entry and surfacing. No underwater interval or physical performance is inferred. The preview uses the head-up tracked model, forward length filter, stabilized 6% crop, mild warming and 0.60/0.50 cutoffs. One side is selected for the entire video from clean, visible pairs unless you supply `--side`. The wider panel shows the source image and outlines the exact model crop. The other panel shows the corrected model input before rotation, with accepted landmarks and filtered raw points. The two raw passes are kept in `pilot/raw.npz` and `mild/raw.npz`. The per-frame coordinates and sources are in `joint-trajectories.csv`.
 

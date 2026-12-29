@@ -86,6 +86,97 @@ speeds can still support Δv if only the middle turn is missing. A time mark
 does not fill a missing sweep, tracker conflict or merge. The inherited
 0.06–1.0 s duration screen and 0.04 m minimum excursion remain provisional.
 
+## Dense labels around reversals
+
+The optional `label-motion` command expands existing hand labels. It uses a
+frozen pose pass to choose review frames. Only the reviewer supplies positions.
+The ordinary `run` command and `data/labels/` stay unchanged.
+
+For a **new swim**, start with the [normal setup](../README.md#quickstart).
+This example uses `data/raw/swim_03.mov` and the swimmer's anatomical left
+side. Substitute the actual name and side. Mark the departure during setup
+and confirm the underwater interval independently of the pose predictions.
+Replace the three example frame numbers with 1-based frames inside that
+interval. The starter labels must include at least one visible hip on the
+selected side after the guard.
+
+```bash
+clip=swim_03
+side=left
+uv run python -m analysis run "$clip" --model models/pose_landmarker_full.task --side "$side"
+uv run python -m analysis mark-swim "$clip"
+uv run python -m analysis label "data/normalized/$clip.mp4" --frames 180 240 300 --landmarks "${side}_hip"
+```
+
+With the track, calibration, timing, initial labels and matching `poses.csv`
+and receipt in place, prepare the frame list **once**. Keep the resulting
+`out/<clip>/motion-ankle.csv` and its JSON receipt. Repeat only the last
+command to resume labeling. In a new shell, set `clip` again first.
+
+```bash
+uv run python -m analysis label-motion "$clip" --foot ankle --prepare
+uv run python -m analysis label-motion "$clip" --foot ankle --fast
+```
+
+For an existing crop study, add `--windows-root PATH/TO/window-tests` to
+the preparation command. This reads each clip's verified `mild/raw.npz`.
+On macOS, `./Label-Motion.command` is specific to the already prepared
+Front 01 and Back 01 ankle queues. It uses `--fast` to keep a single OpenCV window per clip,
+preload the next frame and redraw just the visible image when zooming.
+Image coordinates stay at source resolution. The command without `--fast`
+keeps the original Matplotlib picker available.
+
+To correct an answer, run `./Label-Motion.command --review-frame 41` with
+the desired frame number. This opens that frame of the first clip even
+if complete, then resumes the remaining queue. Use the CLI with just
+`josh_back_01` to revisit a Back frame. Reopening loads only human answers.
+
+- Click to place the highlighted point. P and N move between points.
+  S marks a hidden point. A marks the remaining unanswered points hidden.
+- U undoes the last edit. C clears the requested points on this frame
+  for re-entry. B goes back one frame in the current work list.
+- Press Enter to save this frame and advance. Escape stops without saving
+  unconfirmed edits. Resume with `./Label-Motion.command` alone.
+- Use + and − or scroll to zoom, drag to pan, R for the full frame and F
+  to return to the initial view. The starting view follows earlier hand clicks.
+
+The launcher requests nose, near-side wrist (hand reference), shoulder, hip,
+knee and ankle. Click the center of the ankle joint where the lower leg meets
+the foot. Mark it hidden if you cannot locate it. There is no foot-angle
+measurement. When running the Python CLI directly, pass `--foot ankle` for
+both preparation and labeling. The CLI alone still defaults to `foot_index`
+for earlier labeling sessions. The source pose model still outputs all landmarks.
+`--pair-only` requests just the hip and selected foot point.
+
+| Subset | Sampling |
+|---|---|
+| `centers` | Candidate deep and shallow frames in hip depth, ankle relative to hip and, when requested, foot tip relative to hip. |
+| `turns` | Every candidate plus three frames on each side inside the eligible swim. |
+| `regular` | Approximately 10 frames per second, regardless of tracking or pose quality. |
+| `dense` | One continuous second centered in the interval, including missing detections. |
+| `all` | Default union of turns, regular and dense, once per frame. |
+| `full` | Every eligible frame, including tracking failures. |
+
+Use `--subset centers` for a short first session. Center selection uses the
+existing smoothing and prominence settings. Predicted extrema only nominate
+frames. Never use their timing as manual event labels. Foot-tip timing can
+differ from ankle timing. Existing kick definitions still use ankle depth
+relative to the hip. A turn observed during a tracking failure can be added
+by reviewing the full interval.
+
+The first saved frame starts a separate hand-labeled CSV in
+`data/motion-labels/ankle/` for the launcher, retaining compatible prior
+answers. The earlier `data/motion-labels/foot_index/` dataset stays separate.
+The sidecar identifies the source video, original labels, side and point set.
+For a separate crop experiment, pass `--labels-dir data/motion-labels/ankle`
+to `experiment-pose`. The [two-swim study](dense-motion-methods.md#reproduction-and-outputs)
+has its own runner and requires the [original sampling queues](../data/motion-labels/README.md).
+Adding clicks alone does not add a validation fold to that study.
+Keep the queue frozen across trials. Report the regular subset separately
+from the oversampled turns to assess ordinary performance. Dense adjacent
+clicks can amplify noise in speed estimates, so keep the original speed
+intervals available for comparison.
+
 ## Evaluation workflow
 
 Use a saved, receipted pose file. Whole-clip diagnostics can also inspect
@@ -97,10 +188,11 @@ uv run python -m analysis validate-pose josh_back_01 --whole-clip --poses out/jo
 ```
 
 For metric work, first run each clip with its own calibration and departure.
-Add contiguous hand traces where possible, preserving the earlier sparse labels.
+Use the [separate picker](#dense-labels-around-reversals) for additional
+traces on existing studies. Editing the original sparse labels invalidates
+the frozen queues. The following `validate-pose` checks use `data/labels/`.
 
 ```bash
-uv run python -m analysis label data/normalized/josh_front_01.mp4 --sequence 320 460 --landmarks left_hip left_ankle
 uv run python -m analysis validate-pose josh_front_01 --mask 1 2 6 --windows 0 0.08 0.14 --visibility 0.5 0.7
 uv run python -m analysis validate-pose CLIP_A CLIP_B CLIP_C
 ```
@@ -270,5 +362,6 @@ They include the test interval, four measurement files, masking comparisons,
 search report, trial history and coefficient sensitivity. These outputs are
 ignored by Git. Since this initial check, Back 01 has its own calibration and
 wall mark. The [window comparison](window-study.md) documents the subsequent
-change to the default crop. Dense traces, manual counts, a fresh whole-clip
-assessment and a Windows x64 inference run are still outstanding.
+change to the default crop. The [dense study](dense-motion-results.md)
+now covers both development swims. Independent manual kick counts, a fresh
+whole-clip assessment and a Windows x64 inference check remain open.

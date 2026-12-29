@@ -1,4 +1,5 @@
 import shutil
+import sys
 
 import cv2
 import numpy as np
@@ -111,6 +112,20 @@ def test_levelling_by_two_points_makes_the_line_horizontal(tmp_path):
     assert info.rotation_deg == pytest.approx(4.0, abs=0.1)
     assert (info.width, info.height) == (320, 180)
     assert info.tone_mapped is None  # this test video isn't HDR
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("interactive", [True, False])
+def test_conversion_progress_only_in_terminal(tmp_path, monkeypatch, capfd, interactive):
+    source, _, _ = tilted_line_video(tmp_path)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: interactive)
+    normalize_video(source, str(tmp_path / "clip.mp4"))
+    stderr = capfd.readouterr().err
+    if interactive:
+        assert "Normalizing tilted.mp4 (320x180" in stderr
+        assert "frame=" in stderr and "time=" in stderr
+    else:
+        assert "Normalizing" not in stderr and "frame=" not in stderr
 
 
 @needs_ffmpeg

@@ -91,7 +91,7 @@ def infer(data, model, pilot, turn, folder, plans, transforms, *, cached_only=Fa
     return outputs
 
 
-def predictions(data, model, folder, *, redo=False):
+def predictions(data, model, folder, *, redo=False, times=None):
     """Plan stabilized windows from one pilot, then rerun on mildly warmed frames."""
     turn = choose_turn(data.boxes)
     if not turn:
@@ -101,7 +101,11 @@ def predictions(data, model, folder, *, redo=False):
         raise ValueError("Expected one ordered track row per source frame.")
     base = crop_windows(data.boxes, data.rate, *data.size, scale=TRACKED_CROP_SCALE, adaptive=True)
     windows = np.array([base.get(i, (0, 0, 0, 0)) for i in range(1, n+1)], dtype=np.int32)
-    template = dict(frame=np.arange(n)+1, time_s=timestamps(data.video, n), presence=np.empty(n),
+    if times is None:
+        times = timestamps(data.video, n)
+    if len(times) != n or not np.isfinite(times).all() or (np.diff(times) <= 0).any():
+        raise ValueError("Expected one increasing timestamp per frame.")
+    template = dict(frame=np.arange(n)+1, time_s=times, presence=np.empty(n),
                     image_tensor=np.empty((n, 39, 5), np.float32),
                     world_tensor=np.empty((n, 39, 3), np.float32))
     pilot = infer(data, model, template, turn, folder, {"pilot": windows},

@@ -220,7 +220,8 @@ def test_grid_uses_one_pair_across_clips_and_hard_comparator_never_relaxes():
     assert propose_point(*args) == propose_point(*args) and propose_point(*args) not in START
 
 
-def test_study_resumes_and_freezes_before_holdout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("joint", [False, True])
+def test_study_resumes_and_freezes_before_holdout(tmp_path, monkeypatch, joint):
     from analysis import experiment_review
 
     rendered = []
@@ -294,11 +295,15 @@ def test_study_resumes_and_freezes_before_holdout(tmp_path, monkeypatch):
             "test",
         ]
     )
+    args.joint_reconstruction = joint
     folder = pose_experiment.experiment(args)
     assert [name for _, name in rendered] == ["train", "test"]
     selection = read_json(folder / "selection.json")
-    assert len(pd.read_csv(folder / "components.csv")) == 4 * len(ESTIMATORS)
-    assert selection["selected"]["lomb"]["thresholds"][0] == 0.4
+    components = pd.read_csv(folder / "components.csv")
+    assert len(components) == 4 * (17 if joint else len(ESTIMATORS))
+    assert {"x_supported_rmse", "depth_supported_rmse"} <= set(components)
+    arm = "joint" if joint else "lomb"
+    assert selection["selected"][arm]["thresholds"][0] == 0.4
     held = read_json(next((folder / "holdout").glob("*/report.json")))
     assert held["scales"] == selection["scales"]
     assert held["holdout"]["test"]["production"]["selected"]["speed"]["normalized"] > 2

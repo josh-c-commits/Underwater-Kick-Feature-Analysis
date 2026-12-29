@@ -282,6 +282,48 @@ def test_visuals_run_only_on_request_and_are_reused(project):
     assert [p.stat().st_mtime_ns for p in (still, movie)] == before
 
 
+def test_clean_comparisons_share_frames_and_only_rebuild_changed_views(project, monkeypatch):
+    from analysis import comparison, frames
+    out, _ = project
+    folder = out / "videos"
+    cmd = ["run", "trial", "--render", "comparison"]
+    with pytest.raises(SystemExit, match="comparison needs a completed pose CSV"):
+        main(cmd + ["--defer-pose"])
+    assert not folder.exists()
+    table = landmarks()
+    table.to_csv("input.csv", index=False)
+    main(["run", "trial", "--poses", "input.csv"])
+    assert not folder.exists()
+    measurements = {p: fingerprint(out / p) for p in ("poses.csv", "kinematics.csv", "kicks.csv")}
+    main(cmd)
+    assert measurements == {p: fingerprint(out / p) for p in measurements}
+    assert sorted(p.name for p in folder.glob("*.mp4")) == list(comparison.VIEWS)
+    for key in comparison.VIEWS:
+        assert frames.frame_count(str(folder / key)) == len(table)
+        assert frames.fps(str(folder / key)) == pytest.approx(30)
+    assert fingerprint(folder / comparison.PLAIN) == fingerprint("data/normalized/trial.mp4")
+    assert fingerprint(folder / comparison.POSE) == fingerprint(folder / comparison.GAPS)
+    assert frames.frame_size(str(folder / comparison.PAIR)) == (680, 180)
+    page = (folder / "comparisons.html").read_text()
+    assert all(name in page for name in comparison.VIEWS)
+    stamps = {k: (folder / k).stat().st_mtime_ns for k in comparison.VIEWS}
+    with monkeypatch.context() as patch:
+        patch.setattr(comparison, "_encode", lambda *a: pytest.fail("unexpected re-encode"))
+        main(cmd)
+        (folder / comparison.GAPS).unlink()
+        main(cmd)
+        assert fingerprint(folder / comparison.POSE) == fingerprint(folder / comparison.GAPS)
+    table.loc[17, "left_hip_visibility"] = 0.
+    table.to_csv("input.csv", index=False)
+    main(cmd + ["--poses", "input.csv", "--trajectory-rts"])
+    assert pd.read_csv(out / "joint-trajectories.csv").hip_source[17] == "linear"
+    assert pd.read_csv(out / "joint-trajectories-rts.csv").hip_source[17] == "rts_gap"
+    assert fingerprint(folder / comparison.POSE) != fingerprint(folder / comparison.GAPS)
+    for k in (comparison.PLAIN, comparison.SPOT, comparison.FOLLOW):
+        assert (folder / k).stat().st_mtime_ns == stamps[k]
+    assert (folder / comparison.PAIR).stat().st_mtime_ns != stamps[comparison.PAIR]
+
+
 def test_close_up_review_uses_the_imported_pose_and_refreshes_after_an_edit(project):
     out, _ = project
     cmd = ["run", "trial", "--render", "pose-follow"]

@@ -195,7 +195,7 @@ def _snap(candidates: List[dict], point: Tuple[float, float], radius: float) -> 
 
 def _run_pass(frames: Sequence[int], by_frame: Dict[int, List[dict]], start: Tuple[float, float],
               length: float, expected_area: Optional[float], fps: float, model: MotionModel,
-              area_bounds: Tuple[float, float]) -> Dict[int, Tuple[int, Optional[float]]]:
+              area_bounds: Tuple[float, float], area_prior=None) -> Dict[int, Tuple[int, Optional[float]]]:
     """Follow the swimmer from `start` through `frames` in the order given.
     Returns {frame: (chosen candidate index, expected area then)} for the frames
     where one was chosen."""
@@ -203,10 +203,14 @@ def _run_pass(frames: Sequence[int], by_frame: Dict[int, List[dict]], start: Tup
     chosen: Dict[int, Tuple[int, Optional[float]]] = {}
     early_areas: List[float] = [] if expected_area is None else [expected_area]
     anchored = False
+    # An offline trial may provide a frozen size reference in pass order.
+    # A pass without trusted references retains its ordinary keyframe anchor.
+    priors = area_prior(frames) if area_prior is not None else {}
     for frame in frames:
         filter_.predict()
         candidates = by_frame.get(frame, [])
-        pick = _choose(filter_, candidates, expected_area, area_bounds, model)
+        prior = priors.get(frame, expected_area)
+        pick = _choose(filter_, candidates, prior, area_bounds, model)
         if pick is None:
             filter_.coasting += 1
             if filter_.coasting > model.max_coast * fps:
@@ -214,7 +218,7 @@ def _run_pass(frames: Sequence[int], by_frame: Dict[int, List[dict]], start: Tup
             continue
         candidate = candidates[pick]
         filter_.update((candidate["centroid_x"], candidate["centroid_y"]))
-        chosen[frame] = (pick, expected_area)
+        chosen[frame] = (pick, prior)
         if not anchored:
             # The expected size is anchored to the keyframe's blob together with the
             # first detections after it: that blob alone can be far off (on one real
@@ -238,6 +242,7 @@ def associate(
     max_area_ratio: float = 3.0,
     min_area_ratio: float = 1.0 / 3.0,
     default_length: float = 50.0,
+    *, area_prior=None,
 ) -> pd.DataFrame:
     """
     One row per frame: the chosen candidate's columns, plus `source` (detected,
@@ -290,7 +295,7 @@ def associate(
         for store, frames in ((forward, range(key.frame + 1, nxt)),
                               (backward, range(key.frame - 1, prev, -1))):
             picks = _run_pass(list(frames), by_frame, start, length, expected_area, fps, model,
-                              area_bounds)
+                              area_bounds, area_prior)
             for frame, (index, area) in picks.items():
                 store[frame] = (index, key.frame, area)
     full_length = _full_length(by_frame, forward, backward)

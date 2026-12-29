@@ -1,0 +1,13 @@
+{
+  "video": "29cf306c70d2a16120e6f19a64960115b0e5600954b4afe38815a57429b2a4c2",
+  "original_labels": "023207428e037ec9757af4ac9638602f353e9818fb7a86f9390dab386090228b",
+  "side": "right",
+  "landmarks": [
+    "nose",
+    "right_wrist",
+    "right_shoulder",
+    "right_hip",
+    "right_knee",
+    "right_foot_index"
+  ]
+}

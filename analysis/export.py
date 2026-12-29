@@ -132,7 +132,8 @@ def spotlight(frame: np.ndarray, centre, size, colour, brightness: float = 0.55,
               margin: float = 1.4, feather: float = 0.3) -> np.ndarray:
     """
     The frame greyed out except a soft-edged oval around `centre`, `margin` times
-    the box `size` (w, h), outlined in `colour`. Show the source if the track is lost.
+    the box `size` (w, h). Pass colour=None to omit the status outline.
+    Show the source if the track is lost.
     """
     if (centre is None or size is None or not np.all(np.isfinite(centre))
             or not np.all(np.isfinite(size))):
@@ -154,6 +155,8 @@ def spotlight(frame: np.ndarray, centre, size, colour, brightness: float = 0.55,
     region = frame[y0:y1, x0:x1].astype(np.float32)
     backdrop = out[y0:y1, x0:x1].astype(np.float32)
     out[y0:y1, x0:x1] = (weight * region + (1 - weight) * backdrop).astype(np.uint8)
+    if colour is None:
+        return out
     thickness = max(1, int(round(height / 540)))
     cv2.ellipse(out, (int(round(cx)), int(round(cy))), (int(round(a * (1 + feather / 2))),
                 int(round(b * (1 + feather / 2)))), 0, 0, 360, colour, thickness, cv2.LINE_AA)
@@ -212,13 +215,18 @@ def hud_text(row, fps: float) -> str:
 class VideoOut:
     """Frames piped to ffmpeg as H.264, which plays anywhere (QuickTime included)."""
 
-    def __init__(self, path: str, width: int, height: int, fps: float, crf: int = 20):
+    def __init__(self, path: str, width: int, height: int, fps: float, crf: int = 20, *,
+                 concurrent=False):
         rate = Fraction(fps).limit_denominator(1001)
         self.size = (width, height)
+        # Bound CPU and memory use when several views share a single decode pass.
+        options = (["-filter_threads", "1", "-threads", "2", "-preset", "veryfast",
+                    "-vf", "scale=out_color_matrix=bt709:out_range=tv"] if concurrent
+                   else ["-preset", "fast"])
         self.process = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
              "-s", f"{width}x{height}", "-r", f"{rate.numerator}/{rate.denominator}", "-i", "-",
-             "-c:v", "libx264", "-preset", "fast", "-crf", str(crf), "-pix_fmt", "yuv420p",
+             "-c:v", "libx264", *options, "-crf", str(crf), "-pix_fmt", "yuv420p",
              "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
              "-movflags", "+faststart", path],
             stdin=subprocess.PIPE,

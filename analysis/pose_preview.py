@@ -23,7 +23,7 @@ from .tracking import fixed_box
 CONTEXT = 1000
 
 
-def context(frame, centre, window, prediction, size, number, rts):
+def context(frame, centre, window, prediction, size, number, rts, *, labeled=False):
     """Show the original color and the exact model window in a wider, steady view."""
     canvas = np.full((HEIGHT, CONTEXT, 3), DARK, np.uint8)
     left, top, w, h = fixed_box(*centre, *size, frame.shape[1], frame.shape[0])
@@ -49,7 +49,9 @@ def context(frame, centre, window, prediction, size, number, rts):
             status = "Track excluded"
         colour = ESTIMATE_COLOUR if source in ("linear", "smoothed", "rts_gap") else WHITE
         text(canvas, part.upper() + "    " + status, x0, HEIGHT-39, .58, colour, 2)
-    text(canvas, "Image coordinates only    /    No ground-truth labels or metric calibration", 18, HEIGHT-13, .51, MUTED)
+    note = ("White rings in the crop mark hand labels. Estimates do not count as observations."
+            if labeled else "Image coordinates only    /    No ground-truth labels or metric calibration")
+    text(canvas, note, 18, HEIGHT-13, .51, MUTED)
     return canvas
 
 
@@ -69,7 +71,8 @@ def render(data, path, raw, turn, correct, table, rts):
             count = 0
             for count, frame in frames.iter_frames(data.video):
                 i = count - 1
-                left = context(frame, centers[i], raw["crop"][i], table.iloc[i], size, count, rts)
+                left = context(frame, centers[i], raw["crop"][i], table.iloc[i], size, count, rts,
+                               labeled=getattr(data, "labels", None) is not None)
                 right = review.draw(i, correct(frame))
                 writer.write(np.hstack([left, right]))
             if count != len(table):
@@ -112,6 +115,13 @@ def run(args):
         render(data, path, raw, turn, correct, table, args.trajectory_rts)
         records.done(path.stem, inputs, [path])
     print(path, flush=True)
+    if getattr(args, "render", None) == "comparison":
+        from .comparison import render_comparison
+        linear = table
+        if args.trajectory_rts:
+            linear = joint_trajectories.trajectories(
+                poses, boxes, data.size, raw["time_s"], side=data.side, visibility=BASE[1])
+        render_comparison(data.video, boxes, poses, linear, folder)
 
 
 if __name__ == "__main__":
@@ -121,5 +131,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--side", choices=["left", "right"])
+    parser.add_argument("--render", choices=["comparison"],
+                        help="also write the six clean comparison videos under <out>/videos/")
     parser.add_argument("--trajectory-rts", action="store_true", help="Smooth joints for review (off by default)")
     run(parser.parse_args())
